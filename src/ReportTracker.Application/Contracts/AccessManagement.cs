@@ -15,8 +15,10 @@ public sealed record UserAccessDirectory(Guid UserId, string User, Guid Division
 public sealed record UserPermissionScope(string Code, string Scope, Guid? DivisionId, Guid? ReportDefinitionId, IReadOnlyList<string> Sources);
 public sealed record SaveUserAccessRequest([Required, MaxLength(50)] IReadOnlyList<RoleAssignmentRequest> Assignments, [Required] string RowVersion);
 public sealed record UserRoleMappingDirectory(Guid UserId, string User, string RowVersion,
-    IReadOnlyList<Guid> RoleIds, IReadOnlyList<AccessRole> Roles);
-public sealed record SaveUserRoleMappingRequest([Required, MaxLength(50)] IReadOnlyList<Guid> RoleIds, [Required] string RowVersion);
+    IReadOnlyList<Guid> RoleIds, IReadOnlyList<AccessRole> Roles,
+    IReadOnlyList<AccessReport>? CoordinatorReports = null, IReadOnlyList<Guid>? CoordinatorReportIds = null);
+public sealed record SaveUserRoleMappingRequest([Required, MaxLength(50)] IReadOnlyList<Guid> RoleIds, [Required] string RowVersion,
+    [MaxLength(50)] IReadOnlyList<Guid>? CoordinatorReportIds = null);
 public sealed record CreateAccessRoleRequest([Required, StringLength(64)] string Code, [Required, StringLength(100)] string Name,
     [StringLength(500)] string? Description, [Required, MaxLength(40)] IReadOnlyList<string> Permissions);
 public sealed record UpdateAccessRoleRequest([Required, StringLength(100)] string Name, [StringLength(500)] string? Description,

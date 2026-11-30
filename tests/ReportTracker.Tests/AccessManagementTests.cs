@@ -200,6 +200,72 @@ public sealed class AccessManagementTests
         var access=new TrackingAccess(f.Db,new Actor(f.Member.Id));Assert.Empty(await access.AuthorizedObligations().ToListAsync());
         f.Task.PrimaryAssigneeId=f.Member.Id;await f.Db.SaveChangesAsync();Assert.Single(await access.AuthorizedObligations().ToListAsync());Assert.Single(await access.AuthorizedObligations(true).ToListAsync());Assert.True(await access.HasAsync(AccessPermissions.Upload,f.Division.Id,f.Report.Id,default));
     }
+    [Fact]
+    public async Task Report_coordinator_can_be_assigned_without_reports_and_can_only_write_scoped_component_teams()
+    {
+        await using var f = await Fixture.Create();
+        var role = await f.Db.Roles.SingleAsync(x => x.Code == AccessPermissions.CoordinatorRoleCode);
+        Assert.False(await AccessControlSeed.EnsureCoordinatorAsync(f.Db, default));
+        Assert.Empty(await f.Db.UserRoles.Where(x => x.RoleId == role.Id).ToListAsync());
+        var token = Convert.ToBase64String(f.Member.RowVersion);
+        await Assert.ThrowsAsync<TrackingValidationException>(() =>
+            f.Controller.SaveUserAccess(f.Member.Id, new([new(role.Id, "Global")], token), default));
+
+        var other = new ReportDefinition { Code = "OTHER", Name = "Other", OwnerDivisionId = f.Division.Id, BbRecipient = "BB" };
+        var otherCycle = new ReportCycle { ReportDefinition = other, PeriodKey = "2026-12", PeriodLabel = "December" };
+        var ownVersion = new DefinitionVersion { ReportDefinitionId = f.Report.Id, VersionNumber = 1 };
+        var otherVersion = new DefinitionVersion { ReportDefinitionId = other.Id, VersionNumber = 1 };
+        var ownComponent = new ComponentDefinition { DefinitionVersionId = ownVersion.Id, Name = "Own", ProviderDivisionId = f.Division.Id, ReceivingDivisionId = f.Division.Id };
+        var otherComponent = new ComponentDefinition { DefinitionVersionId = otherVersion.Id, Name = "Other", ProviderDivisionId = f.Division.Id, ReceivingDivisionId = f.Division.Id };
+        f.Db.AddRange(other, ownVersion, otherVersion, ownComponent, otherComponent,
+            new TrackingObligation { ReportCycle = otherCycle, Name = "Unrelated", Recipient = "BB", AccountableDivisionId = f.Division.Id, Type = ObligationType.Internal });
+        await f.Db.SaveChangesAsync();
+
+        var access = new TrackingAccess(f.Db, new Actor(f.Member.Id));
+        Assert.IsType<NoContentResult>(await f.Controller.SaveUserRoles(f.Member.Id, new([role.Id], token, []), default));
+        var mapping = Assert.IsType<UserRoleMappingDirectory>(Assert.IsType<OkObjectResult>((await f.Controller.UserRoles(f.Member.Id, default)).Result).Value);
+        Assert.Equal(role.Id, Assert.Single(mapping.RoleIds));
+        Assert.NotNull(mapping.CoordinatorReportIds);
+        Assert.Empty(mapping.CoordinatorReportIds);
+        var unscoped = Assert.IsType<UserAccessDirectory>(Assert.IsType<OkObjectResult>((await f.Controller.UserAccess(f.Member.Id, default)).Result).Value);
+        Assert.Equal("Unscoped", Assert.Single(unscoped.Assignments).Scope);
+        Assert.Empty(unscoped.EffectivePermissions);
+        Assert.Empty(await access.AuthorizedObligations().ToListAsync());
+        Assert.Empty(await access.ManageableComponentTeams().ToListAsync());
+
+        Assert.IsType<NoContentResult>(await f.Controller.SaveUserRoles(f.Member.Id,
+            new([role.Id], Convert.ToBase64String(f.Member.RowVersion), [f.Report.Id]), default));
+        var grant = Assert.Single(await f.Db.UserRoles.Where(x => x.RoleId == role.Id && x.IsActive).ToListAsync());
+        Assert.Equal(f.Report.Id, grant.ReportDefinitionId);
+        Assert.Null(grant.DivisionId);
+
+        Assert.Equal(f.Task.Id, Assert.Single(await access.AuthorizedObligations().ToListAsync()).Id);
+        Assert.Equal(ownComponent.Id, Assert.Single(await access.ManageableComponentTeams().ToListAsync()).Id);
+        Assert.Empty(await access.AuthorizedObligations(true).ToListAsync());
+        Assert.Empty(await access.AuthorizedReceiptObligations().ToListAsync());
+        foreach (var permission in new[] { AccessPermissions.Cycles, AccessPermissions.Components, AccessPermissions.Responsibilities,
+                     AccessPermissions.Extensions, AccessPermissions.ReportSubmit, AccessPermissions.Reference })
+            Assert.False(await access.HasAsync(permission, f.Division.Id, f.Report.Id, default));
+
+        var setup = new SetupController(f.Db, access, new Microsoft.AspNetCore.Identity.PasswordHasher<AppUser>());
+        Assert.IsType<OkObjectResult>(await setup.CoordinatorProfile(f.Report.Id, default));
+        Assert.IsType<NotFoundResult>(await setup.CoordinatorProfile(other.Id, default));
+        Assert.IsType<OkObjectResult>((await setup.Cycles(f.Report.Id, default)).Result);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => setup.Cycles(other.Id, default));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => setup.CreateCycle(f.Report.Id, default!, default));
+        Assert.IsType<OkObjectResult>((await new ComponentsController(f.Db, access).Get(f.Report.Id, default)).Result);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new ComponentsController(f.Db, access).Get(other.Id, default));
+
+        Assert.IsType<NoContentResult>(await f.Controller.SaveUserRoles(f.Member.Id,
+            new([role.Id], Convert.ToBase64String(f.Member.RowVersion), [other.Id]), default));
+        Assert.Equal(other.Id, Assert.Single(await access.CoordinatedReportIds().ToListAsync()));
+        Assert.IsType<NoContentResult>(await f.Controller.SaveUserRoles(f.Member.Id,
+            new([role.Id], Convert.ToBase64String(f.Member.RowVersion), []), default));
+        Assert.Null(Assert.Single(await f.Db.UserRoles.Where(x => x.RoleId == role.Id && x.IsActive).ToListAsync()).ReportDefinitionId);
+        Assert.Empty(await access.AuthorizedObligations().ToListAsync());
+        Assert.Empty(await access.ManageableComponentTeams().ToListAsync());
+    }
+
     private sealed record Actor(Guid UserId):ICurrentUser;
     private sealed class Fixture:IAsyncDisposable
     {

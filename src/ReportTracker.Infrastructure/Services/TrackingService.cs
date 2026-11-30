@@ -32,6 +32,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var writable = await access.AuthorizedObligations(true).Select(x => x.Id).ToHashSetAsync(ct);
         var assigned = await assignedIds.ToHashSetAsync(ct);
         var incoming = await access.AssignedReceivingObligations().Select(x => x.Id).ToHashSetAsync(ct);
+        var coordinated = await access.CoordinatedReportIds().ToHashSetAsync(ct);
         var divisionIds = rows.SelectMany(x => new Guid?[] { x.AccountableDivisionId, x.ReceivingDivisionId })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id))
@@ -40,7 +41,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var readyForSubmission = rows.Count(x => x.Type == ObligationType.External && x.SendingStatus != SendingStatus.Sent &&
             readiness.TryGetValue(x.Id, out var value) && value.Completed == value.Required);
         var upcoming = rows.Select(x => ToDto(x, owners.GetValueOrDefault(x.PrimaryAssigneeId ?? Guid.Empty, "Unassigned"), writable.Contains(x.Id), now, assigned.Contains(x.Id),
-            readiness.GetValueOrDefault(x.Id), divisions, incoming.Contains(x.Id))).ToList();
+            readiness.GetValueOrDefault(x.Id), divisions, incoming.Contains(x.Id), coordinated.Contains(x.ReportCycle.ReportDefinitionId))).ToList();
         var performance = Enum.GetValues<SendingStatus>().Select(status => new StatusCountDto(Label(status), rows.Count(x => x.SendingStatus == status))).ToList();
         return new(myPending, dueToday, overdue, readyForSubmission, evidencePending, upcoming, performance);
     }
@@ -116,7 +117,8 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
     }
 
     private static ObligationListItemDto ToDto(TrackingObligation row, string owner, bool writable, DateTime now, bool assigned,
-        (int Required, int Completed, IReadOnlyList<PendingComponentDto> Pending)? readiness, IReadOnlyDictionary<Guid, string> divisions, bool incoming)
+        (int Required, int Completed, IReadOnlyList<PendingComponentDto> Pending)? readiness, IReadOnlyDictionary<Guid, string> divisions, bool incoming,
+        bool coordinatorVisible = false)
     {
         var actual = row.SendingStatus == SendingStatus.Sent
             ? row.SendingEvents.Where(x => !x.IsReversed && !x.IsPartial).Select(x => (DateTime?)x.ActualSentAtUtc).Max() : null;
@@ -130,7 +132,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
             readiness?.Required ?? 0, readiness?.Completed ?? 0,
             row.Type == ObligationType.External && readiness is { } value && value.Required == value.Completed,
             row.AccountableDivisionId, divisions.GetValueOrDefault(row.AccountableDivisionId, "Unknown division"), readiness?.Pending ?? [], incoming,
-            row.ReportCycle.ReportDefinitionId, row.ReportCycle.ReportDefinition.Code, row.ReportCycle.PeriodStart);
+            row.ReportCycle.ReportDefinitionId, row.ReportCycle.ReportDefinition.Code, row.ReportCycle.PeriodStart, coordinatorVisible);
     }
 
     private static string RecipientDisplay(TrackingObligation row, IReadOnlyDictionary<Guid, string> divisions)

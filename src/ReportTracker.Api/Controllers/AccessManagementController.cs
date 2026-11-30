@@ -24,9 +24,17 @@ public sealed class AccessManagementController(ReportTrackerDbContext db,Trackin
         var roles=await db.Roles.AsNoTracking().Where(x=>x.IsActive||selected.Contains(x.Id)).OrderBy(x=>x.Name).ToListAsync(ct);
         var permissions=await (from mapping in db.RolePermissions join permission in db.Permissions on mapping.PermissionId equals permission.Id
                               select new {mapping.RoleId,permission.Code}).ToListAsync(ct);
+        var coordinator = roles.FirstOrDefault(x => x.Code == AccessPermissions.CoordinatorRoleCode);
+        var coordinatorReportIds = coordinator is null ? [] : await db.UserRoles.AsNoTracking()
+            .Where(x => x.UserId == userId && x.IsActive && x.RoleId == coordinator.Id && x.ReportDefinitionId.HasValue)
+            .Select(x => x.ReportDefinitionId!.Value).Distinct().ToListAsync(ct);
+        var coordinatorReports = coordinator is null ? [] : await db.ReportDefinitions.AsNoTracking()
+            .Where(x => x.IsActive || coordinatorReportIds.Contains(x.Id)).OrderBy(x => x.Code)
+            .Select(x => new AccessReport(x.Id, x.Code, x.Name)).ToListAsync(ct);
         return Ok(new UserRoleMappingDirectory(user.Id,user.DisplayName,Convert.ToBase64String(user.RowVersion),selected,
             roles.Select(r=>new AccessRole(r.Id,r.Code,r.Name,r.Description,r.IsActive,r.IsSystem,
-                permissions.Where(p=>p.RoleId==r.Id).Select(p=>p.Code).Order().ToArray(),Convert.ToBase64String(r.RowVersion))).ToArray()));
+                permissions.Where(p=>p.RoleId==r.Id).Select(p=>p.Code).Order().ToArray(),Convert.ToBase64String(r.RowVersion))).ToArray(),
+            coordinatorReports, coordinatorReportIds));
     }
     [HttpPut("users/{userId:guid}/roles")]
     public async Task<IActionResult> SaveUserRoles(Guid userId, SaveUserRoleMappingRequest request, CancellationToken ct)
@@ -44,11 +52,30 @@ public sealed class AccessManagementController(ReportTrackerDbContext db,Trackin
         var available=await db.Roles.AsNoTracking().Where(x=>request.RoleIds.Contains(x.Id)).ToListAsync(ct);
         if(available.Count!=request.RoleIds.Count||available.Any(x=>!x.IsActive&&!previous.Contains(x.Id)))
             throw new TrackingValidationException("Choose existing active roles.");
-        if(previous.SetEquals(request.RoleIds))return NoContent();
+        var coordinator = available.FirstOrDefault(x => x.Code == AccessPermissions.CoordinatorRoleCode);
+        var previousCoordinatorReports = existing.Where(x => x.RoleId == coordinator?.Id && x.ReportDefinitionId.HasValue)
+            .Select(x => x.ReportDefinitionId!.Value).ToHashSet();
+        var coordinatorReports = request.CoordinatorReportIds ?? previousCoordinatorReports.ToArray();
+        if (coordinator is not null && (coordinatorReports.Count > 50 ||
+            coordinatorReports.Contains(Guid.Empty) || coordinatorReports.Distinct().Count() != coordinatorReports.Count))
+            throw new TrackingValidationException("Select up to 50 distinct reports for Report Coordinator.");
+        if (coordinator is not null)
+        {
+            var added = coordinatorReports.Where(id => !previousCoordinatorReports.Contains(id)).ToArray();
+            if (added.Length > 0 && (!coordinator.IsActive || await db.ReportDefinitions.CountAsync(x => x.IsActive && added.Contains(x.Id), ct) != added.Length))
+                throw new TrackingValidationException("Choose active reports for the Report Coordinator role.");
+        }
+        if(previous.SetEquals(request.RoleIds) && previousCoordinatorReports.SetEquals(coordinatorReports))return NoContent();
         // Retain old bindings exactly. Selecting another role must not broaden retained grants.
-        var assignments=existing.Where(x=>request.RoleIds.Contains(x.RoleId))
+        var assignments=existing.Where(x=>request.RoleIds.Contains(x.RoleId) && x.RoleId != coordinator?.Id)
             .Select(x=>new RoleAssignmentRequest(x.RoleId,AccessAdministration.Scope(x.DivisionId,x.ReportDefinitionId),x.DivisionId,x.ReportDefinitionId)).ToList();
-        assignments.AddRange(request.RoleIds.Where(id=>!previous.Contains(id)).Select(id=>new RoleAssignmentRequest(id,"Global")));
+        assignments.AddRange(request.RoleIds.Where(id=>!previous.Contains(id) && id != coordinator?.Id).Select(id=>new RoleAssignmentRequest(id,"Global")));
+        if (coordinator is not null)
+        {
+            if (coordinatorReports.Count == 0) assignments.Add(new RoleAssignmentRequest(coordinator.Id, "Unscoped"));
+            else assignments.AddRange(coordinatorReports.Select(id => new RoleAssignmentRequest(coordinator.Id, "Report", ReportDefinitionId: id)));
+        }
+        if (assignments.Count > 50) throw new TrackingValidationException("Choose up to 50 distinct role and scope assignments.");
         await Administration.EnsureAdministratorRemainsAsync(ct,userId:userId,assignments:assignments);
         await Administration.ReplaceAssignmentsAsync(user,assignments,ct);
         await db.SaveChangesAsync(ct);
@@ -73,6 +100,8 @@ public sealed class AccessManagementController(ReportTrackerDbContext db,Trackin
     {
         await access.RequireAsync(AccessPermissions.Roles,null,null,ct);
         var code=request.Code.Trim().ToUpperInvariant(); var name=request.Name.Trim();
+        if (code == AccessPermissions.CoordinatorRoleCode)
+            throw new TrackingValidationException("Install the built-in Report Coordinator role through the access upgrade.");
         if (!Regex.IsMatch(code,"^[A-Z][A-Z0-9_]{2,63}$") || string.IsNullOrWhiteSpace(name)) throw new TrackingValidationException("Use a role code of 3–64 uppercase letters, numbers or underscores, starting with a letter, and enter a role name.");
         if (await db.Roles.AnyAsync(x => x.Code == code || x.Name.ToUpper() == name.ToUpper(),ct)) throw new TrackingConflictException("A role with this code or name already exists.");
         var permissions=AccessAdministration.ValidatePermissions(request.Permissions);
@@ -93,6 +122,10 @@ public sealed class AccessManagementController(ReportTrackerDbContext db,Trackin
         var name=request.Name.Trim(); if (name.Length == 0) throw new TrackingValidationException("Enter a role name.");
         if (await db.Roles.AnyAsync(x => x.Id != roleId && x.Name.ToUpper() == name.ToUpper(),ct)) throw new TrackingConflictException("A role with this name already exists.");
         var permissions=AccessAdministration.ValidatePermissions(request.Permissions);
+        if (role.Code == AccessPermissions.CoordinatorRoleCode &&
+            (name != "Report Coordinator" ||
+             !permissions.ToHashSet().SetEquals(AccessPermissions.Defaults[AccessPermissions.CoordinatorRoleCode])))
+            throw new TrackingValidationException("The built-in Report Coordinator name and permissions are fixed.");
         if (permissions.Any(code => AccessPermissions.Catalog.Any(x => x.Code == code && x.GlobalOnly)) &&
             await db.UserRoles.AnyAsync(x => x.RoleId == roleId && x.IsActive && (x.DivisionId.HasValue || x.ReportDefinitionId.HasValue),ct))
             throw new TrackingValidationException("This role has scoped assignments. Review those scopes before adding global administration permissions.");
@@ -118,13 +151,14 @@ public sealed class AccessManagementController(ReportTrackerDbContext db,Trackin
         var grants=await db.UserRoles.AsNoTracking().Where(x => x.UserId == userId && x.IsActive).ToListAsync(ct);
         var mappings=await (from mapping in db.RolePermissions join permission in db.Permissions on mapping.PermissionId equals permission.Id
                             select new { mapping.RoleId,permission.Code }).ToListAsync(ct);
-        var effective=grants.Where(g => user.IsActive && roles[g.RoleId].IsActive)
+        var effective=grants.Where(g => user.IsActive && roles[g.RoleId].IsActive &&
+                (roles[g.RoleId].Code != AccessPermissions.CoordinatorRoleCode || g.ReportDefinitionId.HasValue))
             .SelectMany(g => mappings.Where(p => p.RoleId == g.RoleId).Select(p => new { p.Code,g.DivisionId,g.ReportDefinitionId,Source=roles[g.RoleId].Name }))
             .GroupBy(x => (x.Code,x.DivisionId,x.ReportDefinitionId))
             .Select(g => new UserPermissionScope(g.Key.Code,AccessAdministration.Scope(g.Key.DivisionId,g.Key.ReportDefinitionId),g.Key.DivisionId,g.Key.ReportDefinitionId,g.Select(x => x.Source).Distinct().Order().ToArray()))
             .OrderBy(x => x.Code).ToArray();
         return Ok(new UserAccessDirectory(user.Id,user.DisplayName,user.DivisionId,Convert.ToBase64String(user.RowVersion),
-            grants.Select(g => new UserRoleAssignment(g.RoleId,roles[g.RoleId].Code,roles[g.RoleId].Name,AccessAdministration.Scope(g.DivisionId,g.ReportDefinitionId),g.DivisionId,g.ReportDefinitionId,roles[g.RoleId].IsActive)).ToArray(),effective));
+            grants.Select(g => new UserRoleAssignment(g.RoleId,roles[g.RoleId].Code,roles[g.RoleId].Name,AccessAdministration.Scope(g.DivisionId,g.ReportDefinitionId,roles[g.RoleId].Code),g.DivisionId,g.ReportDefinitionId,roles[g.RoleId].IsActive)).ToArray(),effective));
     }
     [HttpPut("users/{userId:guid}")]
     public async Task<IActionResult> SaveUserAccess(Guid userId,SaveUserAccessRequest request,CancellationToken ct)

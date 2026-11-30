@@ -6,6 +6,7 @@ public static class AccessPermissions
     public const string Reference = "administration.manage", Reports = "reports.manage", Cycles = "cycles.manage";
     public const string Components = "components.manage", Teams = "component.teams.manage", Responsibilities = "responsibilities.manage";
     public const string Monitor = "reports.monitor", EvidenceReview = "evidence.review", Extensions = "extensions.review", Reminders = "reminders.manage";
+    public const string Coordinate = "reports.coordinate", CoordinatorRoleCode = "REPORT_COORDINATOR";
     public const string ComponentRead = "components.read", ComponentSubmit = "components.submit", Receive = "component.receive";
     public const string ReportRead = "reports.read", ReportSubmit = "report.submit", Upload = "evidence.upload";
     public const string LegacyRead = "tracking.read", LegacyRecord = "tracking.record";
@@ -22,6 +23,7 @@ public static class AccessPermissions
         new(Teams,"Manage component teams","Report configuration","Manage teams in the user's preparing division; explicit global grants cover all divisions."),
         new(Responsibilities,"Assign report responsibilities","Report configuration","Manage coordinating, receiving and final submitting assignments."),
         new(Monitor,"Monitor reports","Monitoring and review","View all period tasks for reports coordinated within scope."),
+        new(Coordinate,"View coordinated reports","Monitoring and review","View profile, recipients, cycles, handovers, submissions and extensions for explicitly scoped reports."),
         new(EvidenceReview,"Review evidence","Monitoring and review","Review evidence while retaining the existing self-review restrictions."),
         new(Extensions,"Review deadline extensions","Monitoring and review","Approve or reject extension requests within scope."),
         new(Reminders,"Manage report reminders","Monitoring and review","Configure report reminder policies within scope."),
@@ -40,6 +42,7 @@ public static class AccessPermissions
         ["REPORT_ADMIN"] = [Reports,Cycles,Components,Teams,Responsibilities,Monitor,EvidenceReview,Extensions,Reminders,LegacyRead],
         ["REPORT_PREPARER"] = [ComponentRead,ComponentSubmit,Upload],
         ["COMPONENT_RECEIVER"] = [Receive],
-        ["FINAL_SUBMITTER"] = [ReportRead,ReportSubmit,Upload]
+        ["FINAL_SUBMITTER"] = [ReportRead,ReportSubmit,Upload],
+        [CoordinatorRoleCode] = [Coordinate,Teams]
     };
 }

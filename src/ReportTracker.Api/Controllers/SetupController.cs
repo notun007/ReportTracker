@@ -29,12 +29,12 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     }
 
     [HttpGet("reports")]
-    public async Task<IActionResult> Reports(CancellationToken ct)
+    public async Task<IActionResult> Reports(CancellationToken ct, [FromQuery] bool coordinatorOnly = false)
     {
         await access.EnsureActiveAsync(ct);
-        var grants = access.ConfigurationGrants();
+        var grants = coordinatorOnly ? access.CoordinatorGrants() : access.ConfigurationGrants();
         var editors = access.Grants("reports.manage");
-        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => grants.Any(g =>
+        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => (!coordinatorOnly || x.IsActive) && grants.Any(g =>
                 (!g.DivisionId.HasValue || g.DivisionId == x.OwnerDivisionId) && (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.Id)))
             .OrderBy(x => x.Name).Select(x => new
             {
@@ -77,6 +77,58 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 x.Version is null ? 0 : deadlineOffsets.GetValueOrDefault(x.Version.Id),
                 Convert.ToBase64String(x.RowVersion), x.CanEdit, locks);
         }));
+    }
+
+    [HttpGet("reports/{reportId:guid}/coordinator-profile")]
+    public async Task<IActionResult> CoordinatorProfile(Guid reportId, CancellationToken ct)
+    {
+        await access.EnsureActiveAsync(ct);
+        var coordinated = access.CoordinatedReportIds();
+        var report = await db.ReportDefinitions.AsNoTracking().Include(x => x.SubmissionRecipient)
+            .Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
+            .SingleOrDefaultAsync(x => x.Id == reportId && coordinated.Contains(x.Id), ct);
+        if (report is null) return NotFound();
+
+        var latestVersionId = await db.DefinitionVersions.Where(x => x.ReportDefinitionId == reportId)
+            .OrderByDescending(x => x.VersionNumber).Select(x => x.Id).FirstOrDefaultAsync(ct);
+        var components = latestVersionId == Guid.Empty ? [] :
+            await db.ComponentDefinitions.AsNoTracking().Where(x => x.DefinitionVersionId == latestVersionId).ToListAsync(ct);
+        var assignments = await CurrentResponsibilities().AsNoTracking().Where(x => x.ReportDefinitionId == reportId &&
+            ((x.ResponsibilityType == ReportResponsibilityAssignmentsController.ControllerResponsibility && x.DivisionId == report.OwnerDivisionId) ||
+             (x.ResponsibilityType == TrackingAccess.ComponentReceiverResponsibility && x.DivisionId == report.ReceivingDivisionId) ||
+             (x.ResponsibilityType == MainSenderResponsibility && x.DivisionId == report.SubmittingDivisionId))).ToListAsync(ct);
+        var divisionIds = components.SelectMany(x => new[] { x.ProviderDivisionId, x.ReceivingDivisionId })
+            .Concat(new[] { report.OwnerDivisionId, report.ReceivingDivisionId ?? Guid.Empty, report.SubmittingDivisionId ?? Guid.Empty })
+            .Distinct().ToArray();
+        var officerIds = components.SelectMany(x => ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId))
+            .Select(x => x.UserId).Concat(assignments.SelectMany(x => new[] { x.PrimaryAssigneeId, x.AlternateAssigneeId ?? Guid.Empty }))
+            .Distinct().ToArray();
+        var officers = await db.Users.AsNoTracking().Where(x => officerIds.Contains(x.Id))
+            .Select(x => new { x.Id, Name = x.DisplayName, x.DivisionId }).ToListAsync(ct);
+        var recipient = report.SubmissionRecipient is { } directory
+            ? new SubmissionRecipientItem(directory.Id, directory.Name, report.SubmissionDepartments
+                .Select(x => new LookupItem(x.DepartmentId, x.Department.Name)).OrderBy(x => x.Name).ToArray())
+            : null;
+        string? OfficerName(Guid? id) => officers.FirstOrDefault(x => x.Id == id)?.Name;
+        return Ok(new
+        {
+            Lookups = new
+            {
+                Divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id))
+                    .Select(x => new LookupItem(x.Id, x.Name)).ToListAsync(ct),
+                Officers = officers,
+                ReportTypes = Array.Empty<ReportTypeItem>()
+            },
+            Recipients = recipient is null ? Array.Empty<SubmissionRecipientItem>() : new[] { recipient },
+            Responsibilities = assignments.Select(x => new
+            {
+                x.Id,
+                Role = x.ResponsibilityType == MainSenderResponsibility ? "Final Submission" :
+                    x.ResponsibilityType == TrackingAccess.ComponentReceiverResponsibility ? "Report Receiver" : ReportResponsibilityAssignmentsController.CoordinatorLabel,
+                Primary = OfficerName(x.PrimaryAssigneeId),
+                Alternate = OfficerName(x.AlternateAssigneeId)
+            }).ToArray()
+        });
     }
 
     [HttpPost("reports")]
@@ -230,7 +282,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         }
 
         await CheckDivision("ownerDivisionId", "Coordinating Division", report.OwnerDivisionId, request.OwnerDivisionId,
-            ReportResponsibilityAssignmentsController.ControllerResponsibility, "Report Controller");
+            ReportResponsibilityAssignmentsController.ControllerResponsibility, ReportResponsibilityAssignmentsController.CoordinatorLabel);
         await CheckDivision("receivingDivisionId", "Receiving Division", report.ReceivingDivisionId, request.ReceivingDivisionId,
             TrackingAccess.ComponentReceiverResponsibility, "Report Receiver");
         await CheckDivision("submittingDivisionId", "Final Submitting Division", report.SubmittingDivisionId, request.SubmittingDivisionId,
@@ -367,7 +419,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         await ValidateResponsibilities(request, ct);
         if (request.CoordinatingDivisionId != report.OwnerDivisionId && await HasDivisionResponsibility(reportId,
             request.CoordinatingDivisionId, ReportResponsibilityAssignmentsController.ControllerResponsibility, ct))
-            throw new TrackingValidationException("Coordinating Division cannot change because the proposed division already has a Report Controller responsibility assigned.");
+            throw new TrackingValidationException($"Coordinating Division cannot change because the proposed division already has a {ReportResponsibilityAssignmentsController.CoordinatorLabel} responsibility assigned.");
         if (request.SubmittingDivisionId != report.SubmittingDivisionId &&
             await HasDivisionResponsibility(reportId, request.SubmittingDivisionId, MainSenderResponsibility, ct))
             throw new TrackingValidationException("Final Submitting Division cannot change because the proposed division already has a Final Submission responsibility assigned.");
@@ -409,7 +461,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Cycles, report.OwnerDivisionId, reportId, ct);
+        await access.RequireReportReadAsync(AccessPermissions.Cycles, report.OwnerDivisionId, reportId, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
             .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var obligations = cycles.SelectMany(x => x.Obligations).ToList();

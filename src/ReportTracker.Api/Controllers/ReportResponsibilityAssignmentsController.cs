@@ -12,7 +12,9 @@ namespace ReportTracker.Api.Controllers;
 [ApiController, Authorize, Route("api/report-definitions/{reportId:guid}/responsibility-assignments")]
 public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbContext db, TrackingAccess access) : ControllerBase
 {
+    // Preserve the stored key used by existing coordinator assignments and audit history.
     public const string ControllerResponsibility = "ReportController";
+    internal const string CoordinatorLabel = "Report Coordinator";
     private const string FinalSubmissionResponsibility = "MainSender";
 
     [HttpGet]
@@ -55,7 +57,7 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
         await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
-        await ValidatePair("Report Controller", report.OwnerDivisionId, request.Controller, ct);
+        await ValidatePair(CoordinatorLabel, report.OwnerDivisionId, request.Controller, ct);
         await ValidatePair("Report Receiver", report.ReceivingDivisionId, request.Receiver, ct);
         await ValidatePair("Final Submission", report.SubmittingDivisionId, request.FinalSubmission, ct);
         MarkAssignmentChange(report, request.RowVersion);

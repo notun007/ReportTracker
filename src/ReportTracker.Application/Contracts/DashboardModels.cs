@@ -35,7 +35,8 @@ public sealed record ObligationListItemDto(
     bool IsAssignedReceiver = false,
     Guid ReportId = default,
     string? ReportCode = null,
-    DateOnly? PeriodStart = null);
+    DateOnly? PeriodStart = null,
+    bool IsCoordinatorVisible = false);
 
 public sealed record PendingComponentDto(Guid Id, string Name, string SendingStatus, string ReceiptStatus, string EvidenceStatus);
 

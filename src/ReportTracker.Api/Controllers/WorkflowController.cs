@@ -18,9 +18,10 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Components, report.OwnerDivisionId, reportId, ct);
+        await access.RequireReportReadAsync(AccessPermissions.Components, report.OwnerDivisionId, reportId, ct);
         var versionId = await db.DefinitionVersions.Where(x => x.ReportDefinitionId == reportId)
-            .OrderByDescending(x => x.VersionNumber).Select(x => x.Id).FirstAsync(ct);
+            .OrderByDescending(x => x.VersionNumber).Select(x => x.Id).FirstOrDefaultAsync(ct);
+        if (versionId == Guid.Empty) return Ok(Array.Empty<ComponentItem>());
         var rows = await db.ComponentDefinitions.AsNoTracking().Where(x => x.DefinitionVersionId == versionId)
             .OrderBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
         return Ok(rows.Select(ToItem));

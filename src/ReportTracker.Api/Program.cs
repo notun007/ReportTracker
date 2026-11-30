@@ -13,7 +13,8 @@ using ReportTracker.Infrastructure.Persistence;
 using ReportTracker.Infrastructure;
 
 var migrateAccess = args.Contains("--migrate-access");
-var builder = WebApplication.CreateBuilder(args.Where(x => x != "--migrate-access").ToArray());
+var migrateCoordinator = args.Contains("--migrate-coordinator-access");
+var builder = WebApplication.CreateBuilder(args.Where(x => x is not ("--migrate-access" or "--migrate-coordinator-access")).ToArray());
 
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<ReportTracker.Api.Infrastructure.GlobalExceptionHandler>();
@@ -79,6 +80,19 @@ builder.Services.AddAuthorization(options => options.DefaultPolicy = new Microso
     .RequireAuthenticatedUser().RequireClaim("user_id").Build());
 
 var app = builder.Build();
+if (migrateCoordinator)
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
+    await using var transaction = await db.Database.BeginTransactionAsync();
+    await db.Database.ExecuteSqlRawAsync("LOCK TABLE \"rt_app_roles\" IN EXCLUSIVE MODE");
+    var added = await ReportTracker.Infrastructure.Services.AccessControlSeed.EnsureCoordinatorAsync(db, default);
+    if (added) await db.SaveChangesAsync();
+    await transaction.CommitAsync();
+    Console.WriteLine(added ? "Report Coordinator role installed. Assign it to specific reports in Role Assignments." :
+        "Report Coordinator role is already installed.");
+    return;
+}
 if (migrateAccess)
 {
     await using var scope=app.Services.CreateAsyncScope();
@@ -103,7 +117,7 @@ if (migrateAccess)
     if (actor == Guid.Empty) throw new InvalidOperationException("No active global access administrator was found. Review administrator grants before upgrading.");
     await ReportTracker.Infrastructure.Services.AccessControlSeed.PrepareAsync(db,true);
     db.AuditEvents.Add(new AuditEvent { EntityType="AccessControl",EntityId=actor,ActorUserId=actor,Action="AccessControlUpgraded",
-        DataJson="{\"preserved\":\"Existing scoped grants, period assignments and contributor snapshots\",\"roles\":5}" });
+        DataJson="{\"preserved\":\"Existing scoped grants, period assignments and contributor snapshots\",\"roles\":6}" });
     await db.SaveChangesAsync();
     await transaction.CommitAsync();
     Console.WriteLine("Access catalogue upgraded. Existing scopes and operational assignments were preserved.");

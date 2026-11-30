@@ -10,8 +10,9 @@ namespace ReportTracker.Infrastructure.Services;
 
 public sealed class AccessAdministration(ReportTrackerDbContext db, TrackingAccess access)
 {
-    public static string Scope(Guid? divisionId,Guid? reportId) => divisionId.HasValue
-        ? reportId.HasValue ? "DivisionReport" : "Division" : reportId.HasValue ? "Report" : "Global";
+    public static string Scope(Guid? divisionId,Guid? reportId,string? roleCode = null) => divisionId.HasValue
+        ? reportId.HasValue ? "DivisionReport" : "Division" : reportId.HasValue ? "Report" :
+            roleCode == AccessPermissions.CoordinatorRoleCode ? "Unscoped" : "Global";
     public static void CheckVersion(Entity row,string version)
     {
         byte[] bytes;
@@ -45,16 +46,20 @@ public sealed class AccessAdministration(ReportTrackerDbContext db, TrackingAcce
                               where globalCodes.Contains(permission.Code) select mapping.RoleId).ToListAsync(ct);
         foreach (var assignment in assignments)
         {
-            if (!roles.ContainsKey(assignment.RoleId)) throw new TrackingValidationException("Choose active roles.");
+            if (!roles.TryGetValue(assignment.RoleId, out var role)) throw new TrackingValidationException("Choose active roles.");
+            var coordinator = role.Code == AccessPermissions.CoordinatorRoleCode;
             var valid=assignment.Scope switch
             {
                 "Global" => !assignment.DivisionId.HasValue && !assignment.ReportDefinitionId.HasValue,
                 "Division" => assignment.DivisionId.HasValue && !assignment.ReportDefinitionId.HasValue,
                 "Report" => !assignment.DivisionId.HasValue && assignment.ReportDefinitionId.HasValue,
+                "Unscoped" => coordinator && !assignment.DivisionId.HasValue && !assignment.ReportDefinitionId.HasValue,
                 "DivisionReport" => assignment.DivisionId.HasValue && assignment.ReportDefinitionId.HasValue,
                 _ => false
             };
             if (!valid) throw new TrackingValidationException("Choose an explicit scope and supply its division or report. Empty scope never grants global access.");
+            if (coordinator && assignment.Scope is not ("Report" or "Unscoped"))
+                throw new TrackingValidationException("Choose a report or leave the Report Coordinator role unscoped.");
             if (assignment.Scope != "Global" && globalRoles.Contains(assignment.RoleId))
                 throw new TrackingValidationException("Roles with administration permissions require an explicit Global scope.");
             if (assignment.DivisionId.HasValue && !await db.Divisions.AnyAsync(x => x.Id == assignment.DivisionId && x.IsActive,ct))

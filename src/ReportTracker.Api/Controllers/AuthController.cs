@@ -131,7 +131,9 @@ public sealed class AuthController(ReportTrackerDbContext db, IAntiforgery antif
     {
         var permissions = await (from role in db.UserRoles join definition in db.Roles on role.RoleId equals definition.Id join grant in db.RolePermissions on role.RoleId equals grant.RoleId
                                  join permission in db.Permissions on grant.PermissionId equals permission.Id
-                                 where role.UserId == user.Id && role.IsActive && definition.IsActive select permission.Code).Distinct().ToListAsync(ct);
+                                 where role.UserId == user.Id && role.IsActive && definition.IsActive &&
+                                     (definition.Code != AccessPermissions.CoordinatorRoleCode || role.ReportDefinitionId.HasValue)
+                                 select permission.Code).Distinct().ToListAsync(ct);
         return new(user.Id, user.DisplayName, user.Email, user.DivisionId, permissions);
     }
 

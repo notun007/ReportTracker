@@ -31,7 +31,8 @@ public static class AccessControlSeed
         foreach (var (code,name) in names)
         {
             var row = roles.FirstOrDefault(x => x.Code == code) ?? roles.FirstOrDefault(x =>
-                x.Name.Equals(name,StringComparison.OrdinalIgnoreCase) || code == "REPORT_ADMIN" && x.Name == "Report Coordinator");
+                x.Name.Equals(name,StringComparison.OrdinalIgnoreCase) || code == "REPORT_ADMIN" &&
+                    x.Code != AccessPermissions.CoordinatorRoleCode && x.Name == "Report Coordinator");
             if (row is null) { row = new AppRole { Code=code, Name=name }; roles.Add(row); db.Roles.Add(row); created.Add(row.Id); }
             row.Code=code; row.Name=name; row.IsSystem=true; row.IsActive=true;
             core.Add(code,row);
@@ -44,8 +45,9 @@ public static class AccessControlSeed
             if (pairs.Add((role.Id,permissions[code].Id))) db.RolePermissions.Add(new RolePermission { RoleId=role.Id, PermissionId=permissions[code].Id });
         }
         foreach (var (code,codes) in AccessPermissions.Defaults)
-            if (!migrateExisting || created.Contains(core[code].Id) || code is "REPORT_PREPARER" or "COMPONENT_RECEIVER" or "FINAL_SUBMITTER")
+            if (core.ContainsKey(code) && (!migrateExisting || created.Contains(core[code].Id) || code is "REPORT_PREPARER" or "COMPONENT_RECEIVER" or "FINAL_SUBMITTER"))
                 foreach (var permission in codes) Map(core[code],permission);
+        await EnsureCoordinatorAsync(db, ct);
         if (!migrateExisting) return core;
         // Preserve the old broad grants with the same division/report scope.
         foreach (var role in roles)
@@ -89,5 +91,35 @@ public static class AccessControlSeed
                 Assign(row.PrimaryAssigneeId,row.ReportDefinitionId,code); Assign(row.AlternateAssigneeId,row.ReportDefinitionId,code);
             }
         return core;
+    }
+
+    public static async Task<bool> EnsureCoordinatorAsync(ReportTrackerDbContext db, CancellationToken ct)
+    {
+        var existing = await db.Roles.SingleOrDefaultAsync(x => x.Code == AccessPermissions.CoordinatorRoleCode, ct);
+        if (existing is not null)
+        {
+            if (!existing.IsSystem || existing.Name != "Report Coordinator")
+                throw new InvalidOperationException("The REPORT_COORDINATOR code is already in use by a different role. Review that role before installing the built-in coordinator role.");
+            return false;
+        }
+        var matchingNames = await db.Roles.Where(x => x.Name.ToUpper() == "REPORT COORDINATOR").ToListAsync(ct);
+        if (matchingNames.Any(x => x.Name.Equals("Report Coordinator", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("An existing role is named Report Coordinator. Review and rename that role before installing the built-in coordinator role.");
+
+        var role = new AppRole { Code = AccessPermissions.CoordinatorRoleCode, Name = "Report Coordinator",
+            Description = "Manage component teams and view explicitly assigned reports.", IsSystem = true, IsActive = true };
+        db.Roles.Add(role);
+        foreach (var code in AccessPermissions.Defaults[AccessPermissions.CoordinatorRoleCode])
+        {
+            var permission = db.Permissions.Local.FirstOrDefault(x => x.Code == code) ??
+                await db.Permissions.SingleOrDefaultAsync(x => x.Code == code, ct);
+            if (permission is null)
+            {
+                permission = new Permission { Code = code, Name = AccessPermissions.Catalog.Single(x => x.Code == code).Name };
+                db.Permissions.Add(permission);
+            }
+            db.RolePermissions.Add(new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
+        }
+        return true;
     }
 }

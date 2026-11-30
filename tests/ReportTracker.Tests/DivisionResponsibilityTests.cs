@@ -169,6 +169,7 @@ public sealed class DivisionResponsibilityTests
         var errors = Assert.IsType<ValidationProblemDetails>(blocked.Value).Errors;
         Assert.Equal(new[] { "ownerDivisionId", "submittingDivisionId" }, errors.Keys.Order().ToArray());
         Assert.All(errors.Values, messages => Assert.Contains("assigned in the current division", Assert.Single(messages)));
+        Assert.Contains("Report Coordinator", Assert.Single(errors["ownerDivisionId"]));
         Assert.Equal(f.C.Id, f.Report.ReceivingDivisionId);
 
         Assert.IsType<NoContentResult>(await controller.UpdateReportConfiguration(f.Report.Id,
