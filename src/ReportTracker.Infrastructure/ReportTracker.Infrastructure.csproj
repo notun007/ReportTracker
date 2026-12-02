@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <EmbeddedResource Include="Persistence\AccessDefaults.json" />
     <ProjectReference Include="..\ReportTracker.Application\ReportTracker.Application.csproj" />
     <ProjectReference Include="..\ReportTracker.Domain\ReportTracker.Domain.csproj" />
   </ItemGroup>

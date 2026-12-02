@@ -44,11 +44,11 @@ public sealed class ReportingCycleLookupTests
     }
 
     [Fact]
-    public async Task Scoped_coordinator_cannot_read_another_reports_cycles()
+    public async Task Cycle_permission_can_read_other_reports()
     {
         await using var db = CreateDb();
         var (actor, _, other, _, _) = await Seed(db);
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => Controller(db, actor).Cycles(other.Id, default));
+        Assert.IsType<OkObjectResult>((await Controller(db, actor).Cycles(other.Id, default)).Result);
     }
 
     [Fact]
@@ -78,7 +78,7 @@ public sealed class ReportingCycleLookupTests
         var role = new AppRole { Name = "Scoped coordinator" };
         var permission = new Permission { Code = "reports.manage", Name = "Manage reports" };
         db.AddRange(division, actor, officer, report, other, role, permission,
-            new UserRole { UserId = actor.Id, RoleId = role.Id, DivisionId = division.Id, ReportDefinitionId = report.Id },
+            new UserRole { UserId = actor.Id, RoleId = role.Id},
             new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
         await db.SaveChangesAsync(); await AccessControlSeed.PrepareAsync(db,true); await db.SaveChangesAsync();
         return (actor.Id, report, other, officer, division);

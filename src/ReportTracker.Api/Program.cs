@@ -112,7 +112,7 @@ if (migrateAccess)
     var actor=await (from user in db.Users join assignment in db.UserRoles on user.Id equals assignment.UserId
                      join mapping in db.RolePermissions on assignment.RoleId equals mapping.RoleId
                      join permission in db.Permissions on mapping.PermissionId equals permission.Id
-                     where user.IsActive && assignment.IsActive && !assignment.DivisionId.HasValue && !assignment.ReportDefinitionId.HasValue &&
+                     where user.IsActive && assignment.IsActive  &&
                          (permission.Code == "administration.manage" || permission.Code == "roles.manage") select user.Id).FirstOrDefaultAsync();
     if (actor == Guid.Empty) throw new InvalidOperationException("No active global access administrator was found. Review administrator grants before upgrading.");
     await ReportTracker.Infrastructure.Services.AccessControlSeed.PrepareAsync(db,true);

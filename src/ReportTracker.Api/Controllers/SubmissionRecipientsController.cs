@@ -17,7 +17,7 @@ public sealed class SubmissionRecipientsController(ReportTrackerDbContext db, Tr
     {
         await access.EnsureActiveAsync(ct);
         if (!await access.ConfigurationGrants().AnyAsync(ct) &&
-            !await access.HasAsync("administration.manage", null, null, ct)) return Forbid();
+            !await access.HasAsync(AccessPermissions.Reference, ct)) return Forbid();
 
         return Ok(await db.SubmissionRecipients.AsNoTracking().OrderBy(x => x.Name)
             .Select(x => new SubmissionRecipientItem(x.Id, x.Name,
@@ -28,7 +28,7 @@ public sealed class SubmissionRecipientsController(ReportTrackerDbContext db, Tr
     [HttpPost]
     public async Task<IActionResult> Create(CreateSubmissionRecipientRequest request, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var name = ValidateName(request.Name, 250, "submission recipient");
         var normalized = name.ToUpperInvariant();
         if (await db.SubmissionRecipients.AnyAsync(x => x.Name.ToUpper() == normalized, ct))
@@ -56,7 +56,7 @@ public sealed class SubmissionRecipientsController(ReportTrackerDbContext db, Tr
 
     private async Task<LookupItem[]?> AddDepartments(Guid recipientId, IReadOnlyList<string> names, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         if (!await db.SubmissionRecipients.AnyAsync(x => x.Id == recipientId, ct)) return null;
         if (names.Count is < 1 or > 20) throw new TrackingValidationException("Enter between 1 and 20 department names.");
         var clean = names.Select(name => ValidateName(name, 150, "department")).ToArray();

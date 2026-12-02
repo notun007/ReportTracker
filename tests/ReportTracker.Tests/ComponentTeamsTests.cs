@@ -13,30 +13,28 @@ namespace ReportTracker.Tests;
 public sealed class ComponentTeamsTests
 {
     [Fact]
-    public async Task Preparing_division_manager_sees_only_its_latest_components_and_active_members_across_reports()
+    public async Task Team_managers_see_latest_components_and_active_members_across_reports()
     {
         await using var f = await Fixture.Create();
         var result = await f.Directory(f.ManagerA);
-        Assert.Equal(new[] { f.A1.Id, f.A2.Id }.Order(), result.Components.Select(x => x.Component.Id).Order());
+        Assert.Equal(new[] { f.A1.Id, f.A2.Id, f.B1.Id }.Order(), result.Components.Select(x => x.Component.Id).Order());
         Assert.Equal(2, result.Components.Select(x => x.ReportId).Distinct().Count());
-        Assert.All(result.Components, x => Assert.Equal(f.A.Id, x.Component.ProviderDivisionId));
-        Assert.All(result.Members, x => Assert.Equal(f.A.Id, x.DivisionId));
+        Assert.Contains(result.Members, x => x.DivisionId == f.B.Id);
         Assert.DoesNotContain(result.Members, x => x.Id == f.Inactive.Id);
         Assert.DoesNotContain(result.Components, x => x.Component.Id == f.Historical.Id);
-        Assert.Empty((await f.Directory(f.ReportOwner)).Components);
-        Assert.Equal(f.B1.Id, Assert.Single((await f.Directory(f.ManagerB)).Components).Component.Id);
+        Assert.Equal(3, (await f.Directory(f.ReportOwner)).Components.Count);
+        Assert.Equal(3, (await f.Directory(f.ManagerB)).Components.Count);
         Assert.Equal(3, (await f.Directory(f.Global)).Components.Count);
     }
 
     [Fact]
-    public async Task Saving_uses_preparing_division_authority_and_preserves_existing_periods_and_team_rules()
+    public async Task Saving_uses_team_permission_and_preserves_existing_periods_and_team_rules()
     {
         await using var f = await Fixture.Create();
         var previousTask = f.Task.RowVersion.ToArray(); var previousTeam = f.Task.ContributorsJson;
         var request = new SetComponentContributorsRequest([new(f.ManagerA.Id, "LeadPreparer"),
             new(f.Preparer.Id, "Preparer"), new(f.Preparer.Id, "Reviewer"), new(f.Preparer.Id, "BackupPreparer")]);
-        foreach (var actor in new[] { f.ReportOwner, f.ManagerB, f.Preparer })
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Components(actor).SetContributors(f.Report1.Id, f.A1.Id, request, default));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Components(f.Preparer).SetContributors(f.Report1.Id, f.A1.Id, request, default));
         Assert.Empty(f.Db.AuditEvents);
         var response = await f.Components(f.ManagerA).SetContributors(f.Report1.Id, f.A1.Id, request, default);
         var saved = Assert.IsType<ComponentItem>(Assert.IsType<OkObjectResult>(response.Result).Value);
@@ -57,16 +55,16 @@ public sealed class ComponentTeamsTests
     }
 
     [Fact]
-    public async Task Report_scope_and_actual_division_membership_are_both_enforced()
+    public async Task Revoking_team_permission_blocks_management_across_reports()
     {
         await using var f = await Fixture.Create();
         var grant = await f.Db.UserRoles.SingleAsync(x => x.UserId == f.ManagerA.Id);
-        grant.ReportDefinitionId = f.Report1.Id; await f.Db.SaveChangesAsync();
-        Assert.Equal(f.A1.Id, Assert.Single((await f.Directory(f.ManagerA)).Components).Component.Id);
+        Assert.Contains((await f.Directory(f.ManagerA)).Components, x => x.Component.Id == f.A2.Id);
+        grant.IsActive = false;
+        await f.Db.SaveChangesAsync();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Components(f.ManagerA).SetContributors(f.Report2.Id, f.A2.Id,
             new([new(f.ManagerA.Id, "LeadPreparer")]), default));
-        grant.DivisionId = f.B.Id; await f.Db.SaveChangesAsync();
-        Assert.Empty((await f.Directory(f.ManagerA)).Components);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Directory(f.ManagerA));
     }
 
     [Theory]
@@ -129,14 +127,11 @@ public sealed class ComponentTeamsTests
         Assert.Equal(taskVersion, f.Task.RowVersion); Assert.Equal(taskTeam, f.Task.ContributorsJson);
     }
 
-    [Theory]
-    [InlineData("owner")]
-    [InlineData("other-division")]
-    [InlineData("preparer")]
-    public async Task Direct_member_save_and_remove_enforce_the_same_division_authority(string scenario)
+    [Fact]
+    public async Task Direct_member_save_and_remove_require_team_permission()
     {
         await using var f = await Fixture.Create();
-        var actor = scenario == "owner" ? f.ReportOwner : scenario == "other-division" ? f.ManagerB : f.Preparer;
+        var actor = f.Preparer;
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Components(actor).SaveTeamMember(f.Report1.Id, f.A1.Id,
             f.ManagerA.Id, new(["Preparer"]), default));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Components(actor).RemoveTeamMember(f.Report1.Id, f.A1.Id, f.Preparer.Id, default));
@@ -220,7 +215,7 @@ public sealed class ComponentTeamsTests
             f.Db.AddRange(f.A, f.B, f.C, f.ManagerA, f.ManagerB, f.ReportOwner, f.Global, f.Preparer, f.Inactive, f.Report1, f.Report2,
                 v1, old, v2, f.A1, f.B1, f.A2, f.Historical, f.Task, role, permission, new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
             foreach (var user in new[] { f.ManagerA, f.ManagerB, f.ReportOwner, f.Global })
-                f.Db.UserRoles.Add(new UserRole { UserId = user.Id, RoleId = role.Id, DivisionId = user == f.Global ? null : user.DivisionId });
+                f.Db.UserRoles.Add(new UserRole { UserId = user.Id, RoleId = role.Id});
             await f.Db.SaveChangesAsync(); await AccessControlSeed.PrepareAsync(f.Db, true); await f.Db.SaveChangesAsync(); return f;
         }
         public ValueTask DisposeAsync() => Db.DisposeAsync();

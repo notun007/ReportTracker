@@ -14,7 +14,7 @@ public sealed class AutomationController(ICycleGenerationService generator, Trac
     [HttpPost("generate-cycles")]
     public async Task<ActionResult<GenerationResult>> GenerateCycles([FromQuery] DateOnly through, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         try
         {
             return Ok(await generator.GenerateAsync(through, ct));
@@ -61,14 +61,14 @@ public sealed class AutomationController(ICycleGenerationService generator, Trac
     private async Task AuthorizeYearlyGeneration(Guid? reportId, CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        if (await access.HasAsync("administration.manage", null, null, ct)) return;
+        if (await access.HasAsync(AccessPermissions.Reference, ct)) return;
         if (!reportId.HasValue)
         {
-            await access.RequireAsync("administration.manage", null, null, ct);
+            await access.RequireAsync(AccessPermissions.Reference, ct);
             return;
         }
         var report = await db.ReportDefinitions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == reportId.Value, ct)
             ?? throw new TrackingValidationException("Choose an active report.");
-        await access.RequireAsync(AccessPermissions.Cycles, report.OwnerDivisionId, report.Id, ct);
+        await access.RequireAsync(AccessPermissions.Cycles, ct);
     }
 }

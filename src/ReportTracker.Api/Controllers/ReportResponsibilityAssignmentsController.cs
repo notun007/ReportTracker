@@ -22,7 +22,7 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         var now = DateTime.UtcNow;
         var assignments = await Current(reportId, now).AsNoTracking().OrderByDescending(x => x.EffectiveFromUtc).ThenBy(x => x.Id).ToListAsync(ct);
         var divisions = await db.Divisions.AsNoTracking().Where(x => x.IsActive).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
@@ -56,7 +56,7 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
     {
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         await ValidatePair(CoordinatorLabel, report.OwnerDivisionId, request.Controller, ct);
         await ValidatePair("Report Receiver", report.ReceivingDivisionId, request.Receiver, ct);
         await ValidatePair("Final Submission", report.SubmittingDivisionId, request.FinalSubmission, ct);
@@ -101,7 +101,7 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
     {
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         var (type, divisionId) = role switch
         {
             "controller" => (ControllerResponsibility, (Guid?)report.OwnerDivisionId),

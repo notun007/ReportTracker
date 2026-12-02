@@ -112,7 +112,7 @@ public sealed class ReportWithComponentsTests
         var actor = User("Coordinator", c); var officerA = User("OfficerA", a); var officerB = User("OfficerB", b); var submitter = User("Submitter", d);
         var role = new AppRole { Name = "Coordinator" }; var permission = new Permission { Code = "reports.manage", Name = "Manage reports" };
         db.AddRange(a, b, c, d, actor, officerA, officerB, submitter, role, permission, new RolePermission { RoleId = role.Id, PermissionId = permission.Id },
-            new UserRole { UserId = actor.Id, RoleId = role.Id, DivisionId = c.Id });
+            new UserRole { UserId = actor.Id, RoleId = role.Id});
         await db.SaveChangesAsync(); await AccessControlSeed.PrepareAsync(db, true); await db.SaveChangesAsync(); return new(a, b, c, d, actor, officerA, officerB, submitter);
     }
 }

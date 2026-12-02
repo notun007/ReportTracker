@@ -19,40 +19,54 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
     }
 
     public IQueryable<UserRole> Grants(string permission) => GrantsAny(permission);
-    public IQueryable<UserRole> GrantsAny(params string[] permissions) =>
+    public IQueryable<UserRole> GrantsAny(params string[] permissions) => EffectiveGrants(UserId)
+        .Where(x => permissions.Contains(x.Code)).Select(x => x.Assignment);
+
+    private sealed record PermissionGrant
+    {
+        public required UserRole Assignment { get; init; }
+        public required string Code { get; init; }
+    }
+
+    private IQueryable<PermissionGrant> EffectiveGrants(Guid userId) =>
         from assignment in db.UserRoles
         join role in db.Roles on assignment.RoleId equals role.Id
         join user in db.Users on assignment.UserId equals user.Id
         join mapping in db.RolePermissions on assignment.RoleId equals mapping.RoleId
         join grant in db.Permissions on mapping.PermissionId equals grant.Id
-        where assignment.UserId == UserId && assignment.IsActive && role.IsActive && user.IsActive && permissions.Contains(grant.Code) &&
-            (role.Code != AccessPermissions.CoordinatorRoleCode || assignment.ReportDefinitionId.HasValue)
-        select assignment;
+        where assignment.UserId == userId && assignment.IsActive && role.IsActive && user.IsActive
+        select new PermissionGrant { Assignment = assignment, Code = grant.Code };
+
+    public async Task<SessionUser> SessionUserAsync(AppUser user, CancellationToken ct)
+    {
+        var permissions = await EffectiveGrants(user.Id).Select(x => x.Code).Distinct().ToListAsync(ct);
+        var granted = permissions.ToHashSet(StringComparer.Ordinal);
+        var rules = await db.AccessUiRules.AsNoTracking().Where(x => x.IsEnabled).OrderBy(x => x.DisplayOrder).ThenBy(x => x.Key).ToListAsync(ct);
+        var visible = rules.Where(rule => rule.AllowAll || rule.PermissionCodes?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Any(granted.Contains) == true).ToArray();
+        var navigation = visible.Where(x => x.GroupId is not null).GroupBy(x => x.GroupId!).Select(group =>
+        {
+            var first = group.First();
+            return new AccessMenuGroup(group.Key, first.GroupTitle ?? group.Key, first.GroupIcon ?? "", first.GroupTone ?? "",
+                group.Select(item => new AccessMenuItem(item.Key, item.Label ?? item.Key, item.Icon ?? "")).ToArray());
+        }).ToArray();
+        return new(user.Id, user.DisplayName, user.Email, user.DivisionId, permissions, navigation,
+            visible.Where(x => x.GroupId is null).Select(x => x.Key).ToArray());
+    }
     public IQueryable<UserRole> ConfigurationGrants() => GrantsAny(AccessPermissions.Configuration);
-    public IQueryable<UserRole> CoordinatorGrants() => Grants(AccessPermissions.Coordinate).Where(x => x.ReportDefinitionId.HasValue);
     public IQueryable<Guid> CoordinatedReportIds()
     {
-        var grants = CoordinatorGrants();
-        return db.ReportDefinitions.Where(report => report.IsActive &&
-            grants.Any(g => g.ReportDefinitionId == report.Id && (!g.DivisionId.HasValue || g.DivisionId == report.OwnerDivisionId)))
-            .Select(report => report.Id);
+        var grants = Grants(AccessPermissions.Coordinate);
+        return db.ReportDefinitions.Where(report => report.IsActive && grants.Any()).Select(report => report.Id);
     }
 
-    public async Task RequireReportReadAsync(string managementPermission, Guid divisionId, Guid reportId, CancellationToken ct)
+    public async Task RequireReportReadAsync(string managementPermission, CancellationToken ct)
     {
-        if (await HasAsync(managementPermission, divisionId, reportId, ct) ||
-            await CoordinatedReportIds().ContainsAsync(reportId, ct)) return;
-        throw new UnauthorizedAccessException("You do not have permission to view this report.");
+        if (!await GrantsAny(managementPermission, AccessPermissions.Coordinate).AnyAsync(ct))
+            throw new UnauthorizedAccessException("You do not have permission to view this report.");
     }
 
-    public async Task<bool> HasAsync(string permission, Guid? divisionId, Guid? reportId, CancellationToken ct)
-    {
-        if (permission is AccessPermissions.ComponentRead or AccessPermissions.ComponentSubmit or AccessPermissions.Receive
-            or AccessPermissions.ReportRead or AccessPermissions.ReportSubmit or AccessPermissions.Upload)
-            return await Grants(permission).AnyAsync(ct);
-        return await Grants(permission).AnyAsync(x => (!x.DivisionId.HasValue || x.DivisionId == divisionId) &&
-            (!x.ReportDefinitionId.HasValue || x.ReportDefinitionId == reportId), ct);
-    }
+    public Task<bool> HasAsync(string permission, CancellationToken ct) => Grants(permission).AnyAsync(ct);
 
     public IQueryable<TrackingObligation> AssignedObligations(bool includeContributors = true)
     {
@@ -67,7 +81,6 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
 
     public IQueryable<ComponentDefinition> ManageableComponentTeams()
     {
-        var divisions = db.Users.Where(x => x.Id == UserId && x.IsActive).Select(x => x.DivisionId);
         var grants = Grants(AccessPermissions.Teams);
         return from component in db.ComponentDefinitions
                join version in db.DefinitionVersions on component.DefinitionVersionId equals version.Id
@@ -75,10 +88,7 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
                join division in db.Divisions on component.ProviderDivisionId equals division.Id
                where report.IsActive && division.IsActive &&
                    !db.DefinitionVersions.Any(v => v.ReportDefinitionId == report.Id && v.VersionNumber > version.VersionNumber) &&
-                   (grants.Any(g => !g.DivisionId.HasValue && !g.ReportDefinitionId.HasValue) ||
-                    divisions.Contains(component.ProviderDivisionId) && grants.Any(g =>
-                        (!g.DivisionId.HasValue || g.DivisionId == component.ProviderDivisionId) &&
-                        (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == report.Id)))
+                   grants.Any()
                select component;
     }
 
@@ -86,8 +96,8 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
     {
         var broad = Grants(writing ? AccessPermissions.LegacyRecord : AccessPermissions.LegacyRead);
         var monitors = GrantsAny(AccessPermissions.Monitor, AccessPermissions.EvidenceReview, AccessPermissions.Extensions);
-        var preparing = writing ? Grants(AccessPermissions.ComponentSubmit) : GrantsAny(AccessPermissions.ComponentRead, AccessPermissions.ComponentSubmit);
-        var submitting = writing ? Grants(AccessPermissions.ReportSubmit) : GrantsAny(AccessPermissions.ReportRead, AccessPermissions.ReportSubmit);
+        var preparing = writing ? GrantsAny(AccessPermissions.ComponentSubmit) : GrantsAny(AccessPermissions.ComponentRead, AccessPermissions.ComponentSubmit);
+        var submitting = writing ? GrantsAny(AccessPermissions.ReportSubmit) : GrantsAny(AccessPermissions.ReportRead, AccessPermissions.ReportSubmit);
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
         var incomingIds = AssignedReceivingObligations().Select(x => x.Id);
         var coordinatedReportIds = CoordinatedReportIds();
@@ -96,15 +106,14 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
             (assignedIds.Contains(x.Id) && (
                 (x.Type == ObligationType.External && submitting.Any()) ||
                 (x.Type != ObligationType.External && preparing.Any()))) ||
-            broad.Any(g => (!g.DivisionId.HasValue || g.DivisionId == x.AccountableDivisionId) && (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.ReportCycle.ReportDefinitionId)) ||
-            (!writing && (incomingIds.Contains(x.Id) || coordinatedReportIds.Contains(x.ReportCycle.ReportDefinitionId) || monitors.Any(g =>
-                (!g.DivisionId.HasValue || g.DivisionId == x.ReportCycle.ReportDefinition.OwnerDivisionId) && (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.ReportCycle.ReportDefinitionId))))));
+            broad.Any() ||
+            (!writing && (incomingIds.Contains(x.Id) || coordinatedReportIds.Contains(x.ReportCycle.ReportDefinitionId) || monitors.Any()))));
     }
 
     public IQueryable<TrackingObligation> AssignedReceivingObligations()
     {
         var now = DateTime.UtcNow;
-        var permissions = Grants(AccessPermissions.Receive);
+        var permissions = GrantsAny(AccessPermissions.Receive);
         var divisions = db.Users.Where(x => x.Id == UserId && x.IsActive).Select(x => x.DivisionId);
         var assignments = db.ResponsibilityAssignments.Where(x => x.ResponsibilityType == ComponentReceiverResponsibility &&
             (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId) && divisions.Contains(x.DivisionId) &&
@@ -123,14 +132,12 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
         return db.TrackingObligations.Where(x => active.Any() && x.PrimaryAssigneeId != UserId && x.AlternateAssigneeId != UserId &&
             !x.SendingEvents.Any(s => !s.IsReversed && s.ActingUserId == UserId) &&
             ((incomingIds.Contains(x.Id) && !preparingIds.Contains(x.Id)) ||
-             (x.Type == ReportTracker.Domain.Enums.ObligationType.External && coordinators.Any(g =>
-                (!g.DivisionId.HasValue || g.DivisionId == x.ReportCycle.ReportDefinition.OwnerDivisionId) &&
-                (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.ReportCycle.ReportDefinitionId)))));
+             (x.Type == ObligationType.External && coordinators.Any())));
     }
 
-    public async Task RequireAsync(string permission, Guid? divisionId, Guid? reportId, CancellationToken ct)
+    public async Task RequireAsync(string permission, CancellationToken ct)
     {
         await EnsureActiveAsync(ct);
-        if (!await HasAsync(permission, divisionId, reportId, ct)) throw new UnauthorizedAccessException("You do not have permission for this action.");
+        if (!await HasAsync(permission, ct)) throw new UnauthorizedAccessException("You do not have permission for this action.");
     }
 }

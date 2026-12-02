@@ -31,6 +31,7 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<AppRole> Roles => Set<AppRole>();
     public DbSet<Permission> Permissions => Set<Permission>();
+    public DbSet<AccessUiRule> AccessUiRules => Set<AccessUiRule>();
     public DbSet<UserRole> UserRoles => Set<UserRole>();
     public DbSet<RolePermission> RolePermissions => Set<RolePermission>();
     public DbSet<ResponsibilityAssignment> ResponsibilityAssignments => Set<ResponsibilityAssignment>();
@@ -102,7 +103,10 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
         modelBuilder.Entity<AppRole>().Property(x => x.Code).HasMaxLength(64);
         modelBuilder.Entity<AppRole>().HasIndex(x => x.Code).IsUnique();
         modelBuilder.Entity<Permission>().HasIndex(x => x.Code).IsUnique();
-        modelBuilder.Entity<UserRole>().HasIndex(x => new { x.UserId, x.RoleId, x.DivisionId, x.ReportDefinitionId }).IsUnique();
+        modelBuilder.Entity<AccessUiRule>().HasKey(x => x.Key);
+        modelBuilder.Entity<AccessUiRule>().Property(x => x.Key).HasMaxLength(100);
+        modelBuilder.Entity<AccessUiRule>().HasData(AccessDefaults.UiRules());
+        modelBuilder.Entity<UserRole>().HasIndex(x => new { x.UserId, x.RoleId }).IsUnique();
         modelBuilder.Entity<RolePermission>().HasIndex(x => new { x.RoleId, x.PermissionId }).IsUnique();
         modelBuilder.Entity<NotificationJob>().HasIndex(x => x.LogicalKey).IsUnique();
         modelBuilder.Entity<CalendarLink>().HasIndex(x => new { x.TrackingObligationId, x.UserId, x.Provider }).IsUnique();

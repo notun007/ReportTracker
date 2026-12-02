@@ -116,7 +116,7 @@ public sealed class SubmissionResponsibilityTests
         await using var db = Db(); var f = await Seed(db);
         var report = f.Task.ReportCycle.ReportDefinition;
         f.Stranger.DivisionId = f.Receiver.DivisionId;
-        db.UserRoles.Add(new UserRole {UserId=f.Stranger.Id,RoleId=(await db.Roles.SingleAsync(x=>x.Code=="COMPONENT_RECEIVER")).Id,ReportDefinitionId=report.Id});
+        db.UserRoles.Add(new UserRole {UserId=f.Stranger.Id,RoleId=(await db.Roles.SingleAsync(x=>x.Code=="COMPONENT_RECEIVER")).Id});
         await db.SaveChangesAsync();
         var controller = new ReceivingOfficersController(db, Access(db, f.Coordinator.Id));
         var directory = Assert.IsType<ReceivingOfficerDirectory>(Assert.IsType<OkObjectResult>((await controller.Get(report.Id, f.Receiver.DivisionId, default)).Result).Value);
@@ -136,7 +136,7 @@ public sealed class SubmissionResponsibilityTests
     }
 
     [Fact]
-    public async Task Receiving_assignments_cannot_be_self_granted_or_managed_outside_coordinator_scope()
+    public async Task Receiving_assignments_require_responsibility_management_permission()
     {
         await using var db = Db(); var f = await Seed(db);
         var report = f.Task.ReportCycle.ReportDefinition;
@@ -145,7 +145,7 @@ public sealed class SubmissionResponsibilityTests
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => controller.Set(report.Id,
             new(f.Receiver.DivisionId, [f.Receiver.Id], Convert.ToBase64String(report.RowVersion)), default));
         var grant = await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id);
-        grant.ReportDefinitionId = Guid.NewGuid(); await db.SaveChangesAsync();
+        grant.IsActive = false; await db.SaveChangesAsync();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new ReceivingOfficersController(db, Access(db, f.Coordinator.Id))
             .Get(report.Id, f.Receiver.DivisionId, default));
         Assert.Empty(db.AuditEvents);
@@ -241,14 +241,14 @@ public sealed class SubmissionResponsibilityTests
     }
 
     [Fact]
-    public async Task Reviewer_permission_is_report_scoped_and_receipt_access_does_not_grant_review()
+    public async Task Revoked_review_permission_and_receipt_access_do_not_grant_review()
     {
         await using var db = Db(); var f = await Seed(db);
         var evidence = new EvidenceDocument { TrackingObligationId = f.Task.Id, OriginalFileName = "proof.pdf", StorageKey = "test.pdf", ContentType = "application/pdf", SizeBytes = 10, UploadedByUserId = f.Sender.Id };
         db.Add(evidence); await db.SaveChangesAsync();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new EvidenceController(db, Access(db, f.Receiver.Id), new ConfigurationBuilder().Build(), null!).Decide(evidence.Id, new EvidenceDecisionRequest("Verified", null), default));
         var grant = await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id);
-        grant.ReportDefinitionId = Guid.NewGuid(); await db.SaveChangesAsync();
+        grant.IsActive = false; await db.SaveChangesAsync();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new EvidenceController(db, Access(db, f.Coordinator.Id), new ConfigurationBuilder().Build(), null!).Decide(evidence.Id, new EvidenceDecisionRequest("Verified", null), default));
         Assert.Empty(await db.EvidenceDecisions.ToListAsync());
     }
@@ -291,8 +291,8 @@ public sealed class SubmissionResponsibilityTests
                 PrimaryAssigneeId = receiver.Id, ResponsibilityType = TrackingAccess.ComponentReceiverResponsibility,
                 EffectiveFromUtc = DateTime.UtcNow.AddDays(-1) },
             new RolePermission { RoleId = role.Id, PermissionId = permission.Id },
-            new UserRole { UserId = sender.Id, RoleId = role.Id, DivisionId = sendingDivision.Id, ReportDefinitionId = report.Id },
-            new UserRole { UserId = coordinator.Id, RoleId = role.Id, DivisionId = sendingDivision.Id, ReportDefinitionId = report.Id });
+            new UserRole { UserId = sender.Id, RoleId = role.Id},
+            new UserRole { UserId = coordinator.Id, RoleId = role.Id});
         await db.SaveChangesAsync(); await AccessControlSeed.PrepareAsync(db, true); await db.SaveChangesAsync(); return new(task, sender, receiver, coordinator, stranger);
     }
 }

@@ -20,7 +20,7 @@ public sealed class ReportingFrequenciesController(ReportTrackerDbContext db, Tr
     public async Task<ActionResult<IReadOnlyList<ReportingFrequencyItem>>> List(CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        if (!await access.HasAsync("administration.manage", null, null, ct) &&
+        if (!await access.HasAsync(AccessPermissions.Reference, ct) &&
             !await access.ConfigurationGrants().AnyAsync(ct))
             return Forbid();
         var frequencies = await db.ReportingFrequencies.AsNoTracking()
@@ -34,7 +34,7 @@ public sealed class ReportingFrequenciesController(ReportTrackerDbContext db, Tr
     [HttpPost]
     public async Task<ActionResult<ReportingFrequencyItem>> Create(CreateReportingFrequencyRequest request, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var code = request.Code.Trim().ToLowerInvariant();
         var name = request.Name.Trim();
         if (!SupportedCodes.Contains(code))
@@ -54,7 +54,7 @@ public sealed class ReportingFrequenciesController(ReportTrackerDbContext db, Tr
     [HttpPut("{id:int}")]
     public async Task<ActionResult<ReportingFrequencyItem>> Update(int id, UpdateReportingFrequencyRequest request, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var frequency = await db.ReportingFrequencies.FirstOrDefaultAsync(x => x.Id == id, ct);
         if (frequency is null) return NotFound();
         var name = request.Name.Trim();

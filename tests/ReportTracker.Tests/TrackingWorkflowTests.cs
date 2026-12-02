@@ -118,7 +118,7 @@ public sealed class TrackingWorkflowTests
     }
 
     [Fact]
-    public async Task Read_permission_is_scoped_and_does_not_grant_sending_authority()
+    public async Task Read_permission_can_view_records_without_sending_authority()
     {
         var actor = Guid.NewGuid();
         await using var provider = Provider(actor);
@@ -128,17 +128,18 @@ public sealed class TrackingWorkflowTests
         visible.PrimaryAssigneeId = hidden.PrimaryAssigneeId;
         var role = new AppRole { Name = "Division viewer" };
         var permission = new Permission { Code = "tracking.read", Name = "Read tracking" };
-        db.AddRange(role, permission, new UserRole { UserId = actor, RoleId = role.Id, DivisionId = visible.AccountableDivisionId },
+        db.AddRange(role, permission, new UserRole { UserId = actor, RoleId = role.Id},
             new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
         await db.SaveChangesAsync(); if (!await db.Permissions.AnyAsync(x => x.Code == AccessPermissions.ReportSubmit)) { await AccessControlSeed.PrepareAsync(db, true); await db.SaveChangesAsync(); }
         var service = provider.GetRequiredService<ITrackingService>();
         var dashboard = await service.GetDashboardAsync(default);
         Assert.Equal(0, dashboard.MyPending);
-        var row = Assert.Single(dashboard.Upcoming);
+        Assert.Equal(2, dashboard.Upcoming.Count);
+        var row = Assert.Single(dashboard.Upcoming, item => item.Id == visible.Id);
         Assert.False(row.CanRecordSending);
         Assert.False(row.IsAssignedToMe);
         Assert.Equal(visible.Id, row.Id);
-        Assert.Null(await service.GetObligationAsync(hidden.Id, default));
+        Assert.NotNull(await service.GetObligationAsync(hidden.Id, default));
         Assert.False(await service.RecordSendingAsync(visible.Id, Command(), default));
     }
 

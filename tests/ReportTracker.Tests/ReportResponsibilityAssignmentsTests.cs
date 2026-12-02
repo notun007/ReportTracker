@@ -48,7 +48,7 @@ public sealed class ReportResponsibilityAssignmentsTests
         Assert.Equal(f.ReceivingDivision.Id, f.Report.ReceivingDivisionId);
         Assert.Equal(f.SubmittingDivision.Id, f.Report.SubmittingDivisionId);
         Assert.Equal(grants, await f.Db.UserRoles.CountAsync());
-        Assert.False(await new TrackingAccess(f.Db, new Actor(f.Controller.Id)).HasAsync("reports.manage", f.ControllerDivision.Id, f.Report.Id, default));
+        Assert.False(await new TrackingAccess(f.Db, new Actor(f.Controller.Id)).HasAsync("reports.manage", default));
         Assert.Equal(3, await f.Db.ResponsibilityAssignments.CountAsync(x => !x.EffectiveToUtc.HasValue));
         Assert.Single(await f.Db.ResponsibilityAssignments.Where(x => x.EffectiveToUtc.HasValue).ToListAsync());
         var audit = await f.Db.AuditEvents.SingleAsync();
@@ -160,7 +160,7 @@ public sealed class ReportResponsibilityAssignmentsTests
     }
 
     [Fact]
-    public async Task Unrelated_scopes_cannot_read_or_change_report_assignments()
+    public async Task Missing_or_revoked_permission_cannot_read_or_change_report_assignments()
     {
         await using var f = await Fixture.Create();
         var endpoint = new ReportResponsibilityAssignmentsController(f.Db, new TrackingAccess(f.Db, new Actor(f.Receiver.Id)));
@@ -168,7 +168,7 @@ public sealed class ReportResponsibilityAssignmentsTests
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => endpoint.Save(f.Report.Id, f.Request(), default));
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => endpoint.Unassign(f.Report.Id, "finalSubmission", new(f.Request().RowVersion), default));
         var grant = await f.Db.UserRoles.SingleAsync(x => x.UserId == f.Manager.Id);
-        grant.ReportDefinitionId = Guid.NewGuid(); await f.Db.SaveChangesAsync();
+        grant.IsActive = false; await f.Db.SaveChangesAsync();
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => f.Endpoint.Get(f.Report.Id, default));
         Assert.Empty(f.Db.AuditEvents);
     }
@@ -230,7 +230,7 @@ public sealed class ReportResponsibilityAssignmentsTests
             var role = new AppRole { Name = "Manager" }; var permission = new Permission { Code = "reports.manage", Name = "Manage reports" };
             f.Db.AddRange(f.ControllerDivision, f.ReceivingDivision, f.SubmittingDivision, f.Manager, f.Controller, f.ControllerDeputy, f.Receiver, f.ReceiverDeputy, f.Submitter, f.SubmitterDeputy, f.Report, f.Task, f.Component, role, permission,
                 new RolePermission { RoleId = role.Id, PermissionId = permission.Id },
-                new UserRole { UserId = f.Manager.Id, RoleId = role.Id, DivisionId = f.ControllerDivision.Id, ReportDefinitionId = f.Report.Id },
+                new UserRole { UserId = f.Manager.Id, RoleId = role.Id},
                 new ResponsibilityAssignment { ReportDefinitionId = f.Report.Id, DivisionId = f.SubmittingDivision.Id, PrimaryAssigneeId = f.Submitter.Id, ResponsibilityType = "MainSender", EffectiveFromUtc = DateTime.UtcNow.AddDays(-1) });
             await f.Db.SaveChangesAsync(); await AccessControlSeed.PrepareAsync(f.Db, true); await f.Db.SaveChangesAsync(); return f;
         }

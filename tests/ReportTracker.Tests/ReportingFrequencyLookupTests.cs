@@ -47,7 +47,7 @@ public sealed class ReportingFrequencyLookupTests
         var role = new AppRole { Name = "System Administrator" };
         var permission = new Permission { Code = permissionCode, Name = permissionCode };
         db.AddRange(division, user, role, permission,
-            new UserRole { UserId = user.Id, RoleId = role.Id, DivisionId = permissionCode == "reports.manage" ? division.Id : null },
+            new UserRole { UserId = user.Id, RoleId = role.Id},
             new RolePermission { RoleId = role.Id, PermissionId = permission.Id },
             new ReportingFrequency { Code = "monthly", Name = "Calendar month", DisplayOrder = 5 },
             new ReportingFrequency { Code = "yearly", Name = "Calendar year", DisplayOrder = 1 });

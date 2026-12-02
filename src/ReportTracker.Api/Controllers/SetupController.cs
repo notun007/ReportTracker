@@ -19,7 +19,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     public async Task<IActionResult> Lookups(CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        if (!await access.ConfigurationGrants().AnyAsync(ct) && !await access.HasAsync("administration.manage", null, null, ct)) return Forbid();
+        if (!await access.ConfigurationGrants().AnyAsync(ct) && !await access.HasAsync(AccessPermissions.Reference, ct)) return Forbid();
         return Ok(new
         {
             Divisions = await db.Divisions.AsNoTracking().Where(x => x.IsActive).OrderBy(x => x.Name).Select(x => new LookupItem(x.Id, x.Name)).ToListAsync(ct),
@@ -32,16 +32,15 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     public async Task<IActionResult> Reports(CancellationToken ct, [FromQuery] bool coordinatorOnly = false)
     {
         await access.EnsureActiveAsync(ct);
-        var grants = coordinatorOnly ? access.CoordinatorGrants() : access.ConfigurationGrants();
-        var editors = access.Grants("reports.manage");
-        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => (!coordinatorOnly || x.IsActive) && grants.Any(g =>
-                (!g.DivisionId.HasValue || g.DivisionId == x.OwnerDivisionId) && (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.Id)))
+        var canView = coordinatorOnly ? await access.HasAsync(AccessPermissions.Coordinate, ct) :
+            await access.ConfigurationGrants().AnyAsync(ct);
+        var canEdit = await access.HasAsync(AccessPermissions.Reports, ct);
+        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => canView && (!coordinatorOnly || x.IsActive))
             .OrderBy(x => x.Name).Select(x => new
             {
                 x.Id, x.Code, x.Name, x.ReportTypeId, ReportTypeName = x.ReportTypeId == 1 ? "RIT" : "None RIT", x.OwnerDivisionId, x.SubmittingDivisionId, x.ReceivingDivisionId, x.BbRecipient,
                 x.SubmissionRecipientId, x.InstructionReference, x.Description, x.RowVersion,
-                CanEdit = x.IsActive && editors.Any(g => (!g.DivisionId.HasValue || g.DivisionId == x.OwnerDivisionId) &&
-                    (!g.ReportDefinitionId.HasValue || g.ReportDefinitionId == x.Id)),
+                CanEdit = x.IsActive && canEdit,
                 RecipientName = x.SubmissionRecipient != null ? x.SubmissionRecipient.Name : x.BbRecipient,
                 Departments = x.SubmissionDepartments.Select(d => new { d.DepartmentId, d.Department.Name }).ToList(),
                 Version = x.Versions.OrderByDescending(v => v.VersionNumber)
@@ -134,7 +133,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPost("reports")]
     public async Task<IActionResult> CreateReport(CreateReportRequest request, CancellationToken ct)
     {
-        await access.RequireAsync("reports.manage", request.OwnerDivisionId, null, ct);
+        await access.RequireAsync(AccessPermissions.Reports, ct);
         if (request.ReportTypeId is not (1 or 2))
             throw new TrackingValidationException("Choose a valid report type.");
         var recipient = request.SubmissionRecipientId is Guid recipientId
@@ -211,9 +210,9 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var report = await db.ReportDefinitions.Include(x => x.SubmissionDepartments)
             .FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync("reports.manage", report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Reports, ct);
         if (request.OwnerDivisionId != report.OwnerDivisionId && request.OwnerDivisionId != Guid.Empty)
-            await access.RequireAsync("reports.manage", request.OwnerDivisionId, reportId, ct);
+            await access.RequireAsync(AccessPermissions.Reports, ct);
 
         if (request.RowVersion != Convert.ToBase64String(report.RowVersion))
             throw new TrackingConflictException("This report changed since you opened it. Reopen Edit report and try again.");
@@ -372,7 +371,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var report = await db.ReportDefinitions.Include(x => x.SubmissionDepartments)
             .FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync("reports.manage", report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Reports, ct);
         var recipient = await ValidateDestination(request.SubmissionRecipientId, request.SubmissionDepartmentIds, ct);
         var previousRecipientId = report.SubmissionRecipientId;
         var previousDepartmentIds = report.SubmissionDepartments.Select(x => x.DepartmentId).ToArray();
@@ -413,9 +412,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     {
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
-        if (request.CoordinatingDivisionId != report.OwnerDivisionId)
-            await access.RequireAsync(AccessPermissions.Responsibilities, request.CoordinatingDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         await ValidateResponsibilities(request, ct);
         if (request.CoordinatingDivisionId != report.OwnerDivisionId && await HasDivisionResponsibility(reportId,
             request.CoordinatingDivisionId, ReportResponsibilityAssignmentsController.ControllerResponsibility, ct))
@@ -461,7 +458,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireReportReadAsync(AccessPermissions.Cycles, report.OwnerDivisionId, reportId, ct);
+        await access.RequireReportReadAsync(AccessPermissions.Cycles, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
             .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var obligations = cycles.SelectMany(x => x.Obligations).ToList();
@@ -488,7 +485,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             .Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
             .FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Cycles, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Cycles, ct);
         if (request.PeriodStart == default || request.PeriodEnd < request.PeriodStart) throw new TrackingValidationException("Enter a valid reporting period.");
         var reportingYear = request.ReportingYear ?? request.PeriodStart.Year;
         if (reportingYear is < 2000 or > 9998 || request.PeriodStart.Year != reportingYear || request.PeriodEnd.Year != reportingYear)
@@ -587,7 +584,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     public async Task<IActionResult> Users(CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        if (!await access.HasAsync(AccessPermissions.Users,null,null,ct) && !await access.HasAsync(AccessPermissions.Roles,null,null,ct)) return Forbid();
+        if (!await access.HasAsync(AccessPermissions.Users, ct) && !await access.HasAsync(AccessPermissions.Roles, ct)) return Forbid();
         var users = await db.Users.AsNoTracking().OrderBy(x => x.DisplayName).ToListAsync(ct);
         var roles = await (from assignment in db.UserRoles join role in db.Roles on assignment.RoleId equals role.Id
                            where assignment.IsActive && role.IsActive
@@ -599,7 +596,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPost("users")]
     public async Task<IActionResult> CreateUser(CreateUserRequest request, CancellationToken ct)
     {
-        await access.RequireAsync(AccessPermissions.Users, null, null, ct);
+        await access.RequireAsync(AccessPermissions.Users, ct);
         if (!await db.Divisions.AnyAsync(x => x.Id == request.DivisionId && x.IsActive, ct)) throw new TrackingValidationException("Choose an active division.");
         var employeeId = request.EmployeeId.Trim();
         var normalizedEmployeeId = employeeId.ToUpperInvariant();
@@ -612,20 +609,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             Email = email, MobileNumber = request.MobileNumber?.Trim(), DivisionId = request.DivisionId };
         db.Users.Add(user);
         db.LocalCredentials.Add(new LocalCredential { UserId = user.Id, PasswordHash = hasher.HashPassword(user, request.Password) });
-        var assignments = request.RoleAssignments?.ToList() ?? [];
-        if (request.RoleAssignments is null && request.IsCoordinator)
-        {
-            var role = await db.Roles.SingleAsync(x => x.Code == "REPORT_ADMIN", ct);
-            assignments.Add(new(role.Id,"Division",request.DivisionId));
-        }
-        if (assignments.Count > 0)
-        {
-            await access.RequireAsync(AccessPermissions.Roles,null,null,ct);
-            var administration=new AccessAdministration(db,access);
-            await administration.ValidateAssignmentsAsync(assignments,ct);
-            await administration.ReplaceAssignmentsAsync(user,assignments,ct);
-        }
-        Audit(nameof(AppUser), user.Id, "UserCreated", new { user.EmployeeId, user.DivisionId, request.IsCoordinator });
+        Audit(nameof(AppUser), user.Id, "UserCreated", new { user.EmployeeId, user.DivisionId });
         await db.SaveChangesAsync(ct);
         return Created($"/api/setup/users/{user.Id}", new { user.Id });
     }
@@ -633,7 +617,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPut("users/{userId:guid}")]
     public async Task<IActionResult> UpdateUser(Guid userId,UpdateAccessUserRequest request,CancellationToken ct)
     {
-        await access.RequireAsync(AccessPermissions.Users,null,null,ct);
+        await access.RequireAsync(AccessPermissions.Users, ct);
         var user=await db.Users.SingleOrDefaultAsync(x => x.Id == userId,ct); if (user is null) return NotFound();
         AccessAdministration.CheckVersion(user,request.RowVersion);
         var name=request.DisplayName.Trim(); var email=request.Email.Trim().ToLowerInvariant();
@@ -649,10 +633,10 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPatch("users/{userId:guid}/status")]
     public async Task<IActionResult> ChangeUserStatus(Guid userId, ChangeUserStatusRequest request, CancellationToken ct)
     {
-        await access.RequireAsync(AccessPermissions.Users, null, null, ct);
+        await access.RequireAsync(AccessPermissions.Users, ct);
         var administration=new AccessAdministration(db,access);
         await using var transaction=await administration.BeginMutationAsync(ct);
-        await access.RequireAsync(AccessPermissions.Users,null,null,ct);
+        await access.RequireAsync(AccessPermissions.Users, ct);
         if (userId == access.UserId && !request.IsActive) throw new TrackingConflictException("You cannot deactivate your own active session.");
         var user = await db.Users.FirstOrDefaultAsync(x => x.Id == userId, ct);
         if (user is null) return NotFound();
@@ -667,7 +651,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPost("users/{userId:guid}/reset-password")]
     public async Task<IActionResult> ResetPassword(Guid userId, ResetPasswordRequest request, CancellationToken ct)
     {
-        await access.RequireAsync(AccessPermissions.Users, null, null, ct);
+        await access.RequireAsync(AccessPermissions.Users, ct);
         var user = await db.Users.FirstOrDefaultAsync(x => x.Id == userId, ct);
         if (user is null) return NotFound();
         var credential = await db.LocalCredentials.FirstOrDefaultAsync(x => x.UserId == userId, ct);
@@ -682,7 +666,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     public async Task<ActionResult<IReadOnlyList<DivisionItem>>> Divisions(CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        if (!await access.HasAsync(AccessPermissions.Divisions,null,null,ct) && !await access.HasAsync(AccessPermissions.Users,null,null,ct) && !await access.HasAsync(AccessPermissions.Roles,null,null,ct)) return Forbid();
+        if (!await access.HasAsync(AccessPermissions.Divisions, ct) && !await access.HasAsync(AccessPermissions.Users, ct) && !await access.HasAsync(AccessPermissions.Roles, ct)) return Forbid();
         return Ok(await db.Divisions.AsNoTracking().OrderBy(x => x.Name)
             .Select(x => new DivisionItem(x.Id, x.Code, x.Name, x.IsActive)).ToListAsync(ct));
     }
@@ -690,7 +674,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     [HttpPost("divisions")]
     public async Task<IActionResult> CreateDivision(CreateDivisionRequest request, CancellationToken ct)
     {
-        await access.RequireAsync(AccessPermissions.Divisions, null, null, ct);
+        await access.RequireAsync(AccessPermissions.Divisions, ct);
         var code = request.Code.Trim().ToUpperInvariant();
         // Treat an existing code as a normal validation outcome, before attempting a database insert.
         if (await db.Divisions.AsNoTracking().AnyAsync(x => x.Code == code, ct))

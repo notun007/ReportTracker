@@ -113,7 +113,6 @@ public sealed class DivisionResponsibilityTests
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
         var f = await Seed(db);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).DivisionId = null;
         (await db.ResponsibilityAssignments.SingleAsync(x => x.ReportDefinitionId == f.Report.Id && x.ResponsibilityType == "MainSender"))
             .EffectiveToUtc = DateTime.UtcNow.AddMinutes(-1);
         var officer = await db.Users.SingleAsync(x => x.DivisionId == f.A.Id);
@@ -150,7 +149,6 @@ public sealed class DivisionResponsibilityTests
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
         var f = await Seed(db);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).DivisionId = null;
         f.Report.ReceivingDivisionId = f.C.Id;
         var now = DateTime.UtcNow;
         db.ResponsibilityAssignments.AddRange(
@@ -193,7 +191,6 @@ public sealed class DivisionResponsibilityTests
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).ReportDefinitionId = null;
         await db.SaveChangesAsync();
         var request = new CreateReportRequest("LATER", "Assign officers later", null, f.C.Id, "BB", null, "Monthly",
             SubmittingDivisionId: f.D.Id, ReceivingDivisionId: f.C.Id, ReportDeadlineOffsetDays: 2);
@@ -224,7 +221,6 @@ public sealed class DivisionResponsibilityTests
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).ReportDefinitionId = null;
         await db.SaveChangesAsync();
         var request = new CreateReportRequest("INVALID", "Invalid report", null, f.C.Id, "BB", null, "Monthly",
             SubmittingDivisionId: f.D.Id, ReceivingDivisionId: f.C.Id);
@@ -259,7 +255,6 @@ public sealed class DivisionResponsibilityTests
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).ReportDefinitionId = null;
         await db.SaveChangesAsync();
         var request = new CreateReportRequest("NEW", "New report", null, f.C.Id, "BB", null, "Monthly",
             SubmittingDivisionId: f.D.Id, PrimarySubmittingAssigneeId: f.Submitter.Id, ReceivingDivisionId: f.C.Id, ReportTypeId: 1);
@@ -432,9 +427,6 @@ public sealed class DivisionResponsibilityTests
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
-        // This test exercises the unchanged contributor rules as an explicit global manager.
-        var grant = await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id);
-        grant.DivisionId = null; grant.ReportDefinitionId = null;
         var component = await db.ComponentDefinitions.SingleAsync(x => x.Name == "Component A");
         var lead = component.PrimaryAssigneeId!.Value;
         var reviewer = new AppUser { EmployeeId = "reviewer", DisplayName = "Reviewer", Email = "reviewer@example.test", DivisionId = f.A.Id };
@@ -472,7 +464,6 @@ public sealed class DivisionResponsibilityTests
         var other = new SubmissionRecipient { Name = "Other organization" };
         var unrelated = new SubmissionRecipientDepartment { Name = "Audit", SubmissionRecipientId = other.Id };
         db.AddRange(recipient, first, second, other, unrelated);
-        (await db.UserRoles.SingleAsync(x => x.UserId == f.Coordinator.Id)).ReportDefinitionId = null;
         await db.SaveChangesAsync();
         var controller = Controller(db, f.Coordinator.Id);
         var request = new CreateReportRequest("AUDIT", "Audit Report", "Monthly audit summary", f.C.Id, null, "AUDIT-2026", "Monthly",
@@ -568,7 +559,7 @@ public sealed class DivisionResponsibilityTests
         report.Versions.Add(version);
         var role = new AppRole { Name = "Coordinator" }; var permission = new Permission { Code = "reports.manage", Name = "Manage reports" };
         db.AddRange(a, b, c, d, preparerA, preparerB, coordinator, submitter, report, role, permission,
-            new RolePermission { RoleId = role.Id, PermissionId = permission.Id }, new UserRole { UserId = coordinator.Id, RoleId = role.Id, DivisionId = c.Id, ReportDefinitionId = report.Id },
+            new RolePermission { RoleId = role.Id, PermissionId = permission.Id }, new UserRole { UserId = coordinator.Id, RoleId = role.Id},
             new ResponsibilityAssignment { ReportDefinitionId = report.Id, DivisionId = d.Id, PrimaryAssigneeId = submitter.Id, ResponsibilityType = "MainSender", EffectiveFromUtc = DateTime.UtcNow.AddDays(-1) },
             new ComponentDefinition { DefinitionVersionId = version.Id, Name = "Component A", ProviderDivisionId = a.Id, ReceivingDivisionId = c.Id, PrimaryAssigneeId = preparerA.Id },
             new ComponentDefinition { DefinitionVersionId = version.Id, Name = "Component B", ProviderDivisionId = b.Id, ReceivingDivisionId = c.Id, PrimaryAssigneeId = preparerB.Id });

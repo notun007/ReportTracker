@@ -49,7 +49,7 @@ public sealed class ComponentContributorAccessTests
     {
         await using var f = await Fixture.Create();
         f.C.ContributorsJson = JsonSerializer.Serialize(new[] { new ComponentContributorItem(f.Unassigned.Id, role) });
-        f.Db.UserRoles.Add(new UserRole {UserId=f.Unassigned.Id,RoleId=(await f.Db.Roles.SingleAsync(x=>x.Code=="REPORT_PREPARER")).Id,ReportDefinitionId=f.C.ReportCycle.ReportDefinitionId});
+        f.Db.UserRoles.Add(new UserRole {UserId=f.Unassigned.Id,RoleId=(await f.Db.Roles.SingleAsync(x=>x.Code=="REPORT_PREPARER")).Id});
         await f.Db.SaveChangesAsync();
         f.Actor.UserId = f.Unassigned.Id;
         var actions = Assert.IsType<ObligationActions>(Assert.IsType<OkObjectResult>((await f.Operations.Actions(f.C.Id, default)).Result).Value);

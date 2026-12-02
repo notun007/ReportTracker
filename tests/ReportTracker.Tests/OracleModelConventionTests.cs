@@ -1,9 +1,11 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Oracle.EntityFrameworkCore;
+using ReportTracker.Application.Abstractions;
 using ReportTracker.Domain.Common;
 using ReportTracker.Domain.Entities;
 using ReportTracker.Infrastructure.Persistence;
+using ReportTracker.Infrastructure.Services;
 
 namespace ReportTracker.Tests;
 
@@ -21,7 +23,15 @@ public sealed class OracleModelConventionTests
         using var db = new ReportTrackerDbContext(options);
         var entityTypes = db.Model.GetEntityTypes().ToArray();
 
-        Assert.Equal(38, entityTypes.Length);
+        Assert.Equal(39, entityTypes.Length);
+        Assert.Equal("rt_access_ui_rules", db.Model.FindEntityType(typeof(AccessUiRule))!.GetTableName());
+        var accessSql = new TrackingAccess(db, new Actor(Guid.NewGuid())).AuthorizedObligations().ToQueryString();
+        Assert.Contains("rt_user_roles", accessSql);
+        var userRole = db.Model.FindEntityType(typeof(UserRole))!;
+        Assert.Null(userRole.FindProperty("DivisionId"));
+        Assert.Null(userRole.FindProperty("ReportDefinitionId"));
+        Assert.Contains(userRole.GetIndexes(), index => index.IsUnique &&
+            index.Properties.Select(property => property.Name).SequenceEqual(new[] { nameof(UserRole.UserId), nameof(UserRole.RoleId) }));
         Assert.All(entityTypes, entityType =>
         {
             var tableName = Assert.IsType<string>(entityType.GetTableName());
@@ -57,4 +67,6 @@ public sealed class OracleModelConventionTests
             Assert.Null(entity.FindProperty("DeputyOfficerId"));
         }
     }
+
+    private sealed record Actor(Guid UserId) : ICurrentUser;
 }

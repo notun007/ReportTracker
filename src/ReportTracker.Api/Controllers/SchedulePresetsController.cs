@@ -29,7 +29,7 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
     [HttpGet]
     public async Task<ActionResult<SchedulePresetDirectory>> List(CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var saved = await db.SchedulePresets.AsNoTracking()
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenByDescending(x => x.Version).ToListAsync(ct);
         var frequencies = await db.ReportingFrequencies.AsNoTracking()
@@ -44,7 +44,7 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
     [HttpGet("preview")]
     public async Task<ActionResult<IReadOnlyList<SchedulePresetPeriod>>> Preview(string ruleCode, DateOnly month, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var rule = FindRule(ruleCode);
         if (month.Year is < 2000 or > 9998) throw new TrackingValidationException("Choose a preview month between 2000 and 9998.");
         var firstMonth = ((month.Month - 1) / rule.MonthsPerPeriod) * rule.MonthsPerPeriod + 1;
@@ -82,7 +82,7 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
     [HttpPost]
     public async Task<ActionResult<SchedulePresetItem>> Create(CreateSchedulePresetRequest request, CancellationToken ct)
     {
-        await access.RequireAsync("administration.manage", null, null, ct);
+        await access.RequireAsync(AccessPermissions.Reference, ct);
         var rule = FindRule(request.RuleCode);
         var configuredPeriods = request.WeeklyPeriods;
         if (configuredPeriods is not null)

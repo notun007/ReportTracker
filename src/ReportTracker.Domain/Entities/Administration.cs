@@ -11,8 +11,30 @@ public sealed class AppRole : Entity
     public bool IsActive { get; set; } = true;
     public bool IsSystem { get; set; }
 }
-public sealed class Permission : Entity { public required string Code { get; set; } public required string Name { get; set; } }
-public sealed class UserRole : Entity { public Guid UserId { get; set; } public Guid RoleId { get; set; } public Guid? DivisionId { get; set; } public Guid? ReportDefinitionId { get; set; } public bool IsActive { get; set; } = true; }
+public sealed class Permission : Entity
+{
+    public required string Code { get; set; }
+    public required string Name { get; set; }
+    public string? GroupName { get; set; }
+    public string? Description { get; set; }
+    public bool GlobalOnly { get; set; }
+}
+
+public sealed class AccessUiRule
+{
+    public required string Key { get; set; }
+    public string? GroupId { get; set; }
+    public string? GroupTitle { get; set; }
+    public string? GroupIcon { get; set; }
+    public string? GroupTone { get; set; }
+    public string? Label { get; set; }
+    public string? Icon { get; set; }
+    public int DisplayOrder { get; set; }
+    public string? PermissionCodes { get; set; }
+    public bool AllowAll { get; set; }
+    public bool IsEnabled { get; set; } = true;
+}
+public sealed class UserRole : Entity { public Guid UserId { get; set; } public Guid RoleId { get; set; } public bool IsActive { get; set; } = true; }
 public sealed class RolePermission : Entity { public Guid RoleId { get; set; } public Guid PermissionId { get; set; } }
 
 public sealed class ResponsibilityAssignment : Entity

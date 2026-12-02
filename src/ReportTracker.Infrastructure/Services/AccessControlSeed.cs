@@ -12,29 +12,25 @@ public static class AccessControlSeed
     // administrators' later permission changes and revocations must remain effective.
     public static async Task<IReadOnlyDictionary<string,AppRole>> PrepareAsync(ReportTrackerDbContext db, bool migrateExisting, CancellationToken ct = default)
     {
+        var defaults = AccessDefaults.Read();
         var permissions = await db.Permissions.ToDictionaryAsync(x => x.Code, ct);
-        foreach (var permission in AccessPermissions.Catalog)
+        foreach (var permission in defaults.Permissions)
             if (!permissions.ContainsKey(permission.Code))
             {
-                var row = new Permission { Code = permission.Code, Name = permission.Name };
+                var row = NewPermission(permission);
                 permissions.Add(row.Code, row); db.Permissions.Add(row);
             }
-            else permissions[permission.Code].Name = permission.Name;
         var roles = await db.Roles.ToListAsync(ct);
         var core = new Dictionary<string,AppRole>();
         var created = new HashSet<Guid>();
-        var names = new Dictionary<string,string>
+        foreach (var template in defaults.Roles.Where(x => !x.InstallSeparately))
         {
-            ["SYS_ADMIN"]="System Administrator", ["REPORT_ADMIN"]="Reporting Administrator",
-            ["REPORT_PREPARER"]="Report Preparer", ["COMPONENT_RECEIVER"]="Component Receiver", ["FINAL_SUBMITTER"]="Final Submitter"
-        };
-        foreach (var (code,name) in names)
-        {
+            var (code,name,description,_,_,_) = template;
             var row = roles.FirstOrDefault(x => x.Code == code) ?? roles.FirstOrDefault(x =>
                 x.Name.Equals(name,StringComparison.OrdinalIgnoreCase) || code == "REPORT_ADMIN" &&
-                    x.Code != AccessPermissions.CoordinatorRoleCode && x.Name == "Report Coordinator");
+                    x.Code != defaults.Roles.Single(role => role.InstallSeparately).Code && x.Name == "Report Coordinator");
             if (row is null) { row = new AppRole { Code=code, Name=name }; roles.Add(row); db.Roles.Add(row); created.Add(row.Id); }
-            row.Code=code; row.Name=name; row.IsSystem=true; row.IsActive=true;
+            row.Code=code; row.Name=name; row.Description ??= description; row.IsSystem=true; row.IsActive=true;
             core.Add(code,row);
         }
         foreach (var role in roles.Where(x => string.IsNullOrWhiteSpace(x.Code))) role.Code="ROLE_"+role.Id.ToString("N").ToUpperInvariant();
@@ -44,61 +40,68 @@ public static class AccessControlSeed
         {
             if (pairs.Add((role.Id,permissions[code].Id))) db.RolePermissions.Add(new RolePermission { RoleId=role.Id, PermissionId=permissions[code].Id });
         }
-        foreach (var (code,codes) in AccessPermissions.Defaults)
+        foreach (var (code,_,_,codes,_,_) in defaults.Roles)
             if (core.ContainsKey(code) && (!migrateExisting || created.Contains(core[code].Id) || code is "REPORT_PREPARER" or "COMPONENT_RECEIVER" or "FINAL_SUBMITTER"))
                 foreach (var permission in codes) Map(core[code],permission);
         await EnsureCoordinatorAsync(db, ct);
         if (!migrateExisting) return core;
-        // Preserve the old broad grants with the same division/report scope.
+        // Translate legacy permission codes for existing roles.
         foreach (var role in roles)
         {
             if (mappings.Any(x => x.RoleId == role.Id && x.PermissionId == permissions[AccessPermissions.Reference].Id))
                 foreach (var code in new[] { AccessPermissions.Users,AccessPermissions.Divisions,AccessPermissions.Roles }) Map(role,code);
             if (mappings.Any(x => x.RoleId == role.Id && x.PermissionId == permissions[AccessPermissions.Reports].Id))
-                foreach (var code in AccessPermissions.Defaults["REPORT_ADMIN"].Where(x => x != AccessPermissions.LegacyRead)) Map(role,code);
+                foreach (var code in defaults.Roles.Single(x => x.Code == "REPORT_ADMIN").Permissions.Where(x => x != AccessPermissions.LegacyRead)) Map(role,code);
             if (mappings.Any(x => x.RoleId == role.Id && x.PermissionId == permissions[AccessPermissions.LegacyRecord].Id)) Map(role,AccessPermissions.Upload);
         }
+
+        // Legacy workflow duties can restore operational roles only when every grant still requires assigned work.
+        var operationalCodes = new[] { "REPORT_PREPARER", "COMPONENT_RECEIVER", "FINAL_SUBMITTER" };
+        var operationalRoles = defaults.Roles.Where(role => operationalCodes.Contains(role.Code))
+            .Where(role =>
+            {
+                var allowed = role.Permissions.Select(code => permissions[code].Id).ToHashSet();
+                return pairs.Where(pair => pair.RoleId == core[role.Code].Id).All(pair => allowed.Contains(pair.PermissionId));
+            }).ToDictionary(role => role.Code, role => core[role.Code].Id);
         var userIds = (await db.Users.Select(x => x.Id).ToListAsync(ct)).ToHashSet();
-        var existing = await db.UserRoles.ToListAsync(ct);
-        void Assign(Guid? userId,Guid reportId,string code)
+        var existing = (await db.UserRoles.Select(row => new { row.UserId, row.RoleId }).ToListAsync(ct))
+            .Select(row => (row.UserId, row.RoleId)).ToHashSet();
+        void Assign(Guid? userId, string code)
         {
-            if (!userId.HasValue || !userIds.Contains(userId.Value)) return;
-            var roleId=core[code].Id;
-            if (existing.Any(x => x.UserId == userId && x.RoleId == roleId && x.DivisionId == null && x.ReportDefinitionId == reportId)) return;
-            var row=new UserRole { UserId=userId.Value,RoleId=roleId,ReportDefinitionId=reportId };
-            existing.Add(row); db.UserRoles.Add(row);
+            if (userId is not { } id || !userIds.Contains(id) || !operationalRoles.TryGetValue(code, out var roleId) ||
+                !existing.Add((id, roleId))) return;
+            db.UserRoles.Add(new UserRole { UserId = id, RoleId = roleId });
         }
-        var versions=await db.DefinitionVersions.AsNoTracking().ToDictionaryAsync(x => x.Id,x => x.ReportDefinitionId,ct);
+
         foreach (var component in await db.ComponentDefinitions.AsNoTracking().ToListAsync(ct))
-        {
-            if (!versions.TryGetValue(component.DefinitionVersionId,out var reportId)) continue;
-            Assign(component.PrimaryAssigneeId,reportId,"REPORT_PREPARER"); Assign(component.AlternateAssigneeId,reportId,"REPORT_PREPARER");
-            foreach (var member in ComponentValidation.Contributors(component.ContributorsJson,component.PrimaryAssigneeId,component.AlternateAssigneeId))
-                Assign(member.UserId,reportId,"REPORT_PREPARER");
-        }
-        var cycles=await db.ReportCycles.AsNoTracking().ToDictionaryAsync(x => x.Id,x => x.ReportDefinitionId,ct);
+            foreach (var member in ComponentValidation.Contributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId))
+                Assign(member.UserId, "REPORT_PREPARER");
         foreach (var task in await db.TrackingObligations.AsNoTracking().ToListAsync(ct))
         {
-            if (!cycles.TryGetValue(task.ReportCycleId,out var reportId)) continue;
-            var code=task.Type == ObligationType.External ? "FINAL_SUBMITTER" : "REPORT_PREPARER";
-            Assign(task.PrimaryAssigneeId,reportId,code); Assign(task.AlternateAssigneeId,reportId,code);
-            foreach (var member in ComponentValidation.Contributors(task.ContributorsJson,task.PrimaryAssigneeId,task.AlternateAssigneeId)) Assign(member.UserId,reportId,code);
+            var code = task.Type == ObligationType.External ? "FINAL_SUBMITTER" : "REPORT_PREPARER";
+            Assign(task.PrimaryAssigneeId, code);
+            Assign(task.AlternateAssigneeId, code);
+            foreach (var member in ComponentValidation.Contributors(task.ContributorsJson, task.PrimaryAssigneeId, task.AlternateAssigneeId))
+                Assign(member.UserId, code);
         }
-        foreach (var row in await db.ResponsibilityAssignments.AsNoTracking().ToListAsync(ct))
-            if (row.ResponsibilityType is "MainSender" or TrackingAccess.ComponentReceiverResponsibility)
+        foreach (var responsibility in await db.ResponsibilityAssignments.AsNoTracking().ToListAsync(ct))
+            if (responsibility.ResponsibilityType is "MainSender" or TrackingAccess.ComponentReceiverResponsibility)
             {
-                var code=row.ResponsibilityType == "MainSender" ? "FINAL_SUBMITTER" : "COMPONENT_RECEIVER";
-                Assign(row.PrimaryAssigneeId,row.ReportDefinitionId,code); Assign(row.AlternateAssigneeId,row.ReportDefinitionId,code);
+                var code = responsibility.ResponsibilityType == "MainSender" ? "FINAL_SUBMITTER" : "COMPONENT_RECEIVER";
+                Assign(responsibility.PrimaryAssigneeId, code);
+                Assign(responsibility.AlternateAssigneeId, code);
             }
         return core;
     }
 
     public static async Task<bool> EnsureCoordinatorAsync(ReportTrackerDbContext db, CancellationToken ct)
     {
-        var existing = await db.Roles.SingleOrDefaultAsync(x => x.Code == AccessPermissions.CoordinatorRoleCode, ct);
+        var defaults = AccessDefaults.Read();
+        var template = defaults.Roles.Single(x => x.InstallSeparately);
+        var existing = await db.Roles.SingleOrDefaultAsync(x => x.Code == template.Code, ct);
         if (existing is not null)
         {
-            if (!existing.IsSystem || existing.Name != "Report Coordinator")
+            if (!existing.IsSystem)
                 throw new InvalidOperationException("The REPORT_COORDINATOR code is already in use by a different role. Review that role before installing the built-in coordinator role.");
             return false;
         }
@@ -106,20 +109,31 @@ public static class AccessControlSeed
         if (matchingNames.Any(x => x.Name.Equals("Report Coordinator", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("An existing role is named Report Coordinator. Review and rename that role before installing the built-in coordinator role.");
 
-        var role = new AppRole { Code = AccessPermissions.CoordinatorRoleCode, Name = "Report Coordinator",
-            Description = "Manage component teams and view explicitly assigned reports.", IsSystem = true, IsActive = true };
+        var role = new AppRole { Code = template.Code, Name = template.Name,
+            Description = template.Description, IsSystem = true, IsActive = true };
         db.Roles.Add(role);
-        foreach (var code in AccessPermissions.Defaults[AccessPermissions.CoordinatorRoleCode])
+        foreach (var code in template.Permissions)
         {
             var permission = db.Permissions.Local.FirstOrDefault(x => x.Code == code) ??
                 await db.Permissions.SingleOrDefaultAsync(x => x.Code == code, ct);
             if (permission is null)
             {
-                permission = new Permission { Code = code, Name = AccessPermissions.Catalog.Single(x => x.Code == code).Name };
+                permission = NewPermission(defaults.Permissions.Single(x => x.Code == code));
                 db.Permissions.Add(permission);
             }
             db.RolePermissions.Add(new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
         }
         return true;
+    }
+
+    private static Permission NewPermission(AccessPermission definition) => new() { Code = definition.Code,
+        Name = definition.Name, GroupName = definition.Group, Description = definition.Description, GlobalOnly = definition.GlobalOnly };
+
+    public static async Task<string[]> PrepareOwnerAsync(ReportTrackerDbContext db, AppUser owner, CancellationToken ct)
+    {
+        var roles = await PrepareAsync(db, false, ct);
+        var ownerRoles = AccessDefaults.Read().Roles.Where(role => role.AssignToOwner).Select(role => roles[role.Code]).ToArray();
+        db.UserRoles.AddRange(ownerRoles.Select(role => new UserRole { UserId = owner.Id, RoleId = role.Id }));
+        return ownerRoles.Select(role => role.Name).ToArray();
     }
 }

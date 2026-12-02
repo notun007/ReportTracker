@@ -74,7 +74,7 @@ public sealed class DivisionCreationTests
         var divisionId = await db.Divisions.Select(division => division.Id).SingleAsync();
 
         var result = await Controller(db, actor).CreateUser(
-            new CreateUserRequest(employeeId, "Another user", email, null, divisionId, "TestPassword123!", false), default);
+            new CreateUserRequest(employeeId, "Another user", email, null, divisionId, "TestPassword123!"), default);
 
         var problem = Assert.IsType<ProblemDetails>(Assert.IsType<ConflictObjectResult>(result).Value);
         Assert.Equal(field, problem.Extensions["field"]);

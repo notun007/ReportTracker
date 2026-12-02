@@ -1,6 +1,7 @@
 using System.Data;
 using System.Net;
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -66,15 +67,15 @@ public sealed class AuthController(ReportTrackerDbContext db, IAntiforgery antif
             var user = new AppUser { EmployeeId = request.EmployeeId.Trim(), DisplayName = request.DisplayName.Trim(), Email = request.Email.Trim().ToLowerInvariant(), DivisionId = division.Id };
             db.AddRange(division,user);
             db.LocalCredentials.Add(new LocalCredential { UserId=user.Id,PasswordHash=hasher.HashPassword(user,request.Password) });
-            var core = await AccessControlSeed.PrepareAsync(db,false,ct);
-            db.UserRoles.AddRange(new UserRole { UserId=user.Id,RoleId=core["SYS_ADMIN"].Id },new UserRole { UserId=user.Id,RoleId=core["REPORT_ADMIN"].Id });
-            db.AuditEvents.Add(new AuditEvent { EntityType = nameof(AppUser), EntityId = user.Id, ActorUserId = user.Id, Action = "InitialSetup", DataJson = "{\"roles\":[\"System Administrator\",\"Reporting Administrator\"]}" });
+            var roles = await AccessControlSeed.PrepareOwnerAsync(db, user, ct);
+            db.AuditEvents.Add(new AuditEvent { EntityType = nameof(AppUser), EntityId = user.Id, ActorUserId = user.Id,
+                Action = "InitialSetup", DataJson = JsonSerializer.Serialize(new { roles }) });
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
             created = user;
         });
         await SignInAsync(created!);
-        return Ok(await UserDtoAsync(created!, ct));
+        return Ok(await access.SessionUserAsync(created!, ct));
     }
 
     [HttpPost("login")]
@@ -100,7 +101,7 @@ public sealed class AuthController(ReportTrackerDbContext db, IAntiforgery antif
         await db.LocalCredentials.Where(x => x.Id == credential.Id).ExecuteUpdateAsync(set => set
             .SetProperty(x => x.FailedAttempts, 0).SetProperty(x => x.LockedUntilUtc, (DateTime?)null).SetProperty(x => x.PasswordHash, hash), ct);
         await SignInAsync(user);
-        return Ok(await UserDtoAsync(user, ct));
+        return Ok(await access.SessionUserAsync(user, ct));
     }
 
     [HttpPost("logout")]
@@ -124,17 +125,7 @@ public sealed class AuthController(ReportTrackerDbContext db, IAntiforgery antif
     {
         if (User.Identity?.IsAuthenticated != true) return null;
         var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == access.UserId && x.IsActive, ct);
-        return user is null ? null : await UserDtoAsync(user, ct);
-    }
-
-    private async Task<SessionUser> UserDtoAsync(AppUser user, CancellationToken ct)
-    {
-        var permissions = await (from role in db.UserRoles join definition in db.Roles on role.RoleId equals definition.Id join grant in db.RolePermissions on role.RoleId equals grant.RoleId
-                                 join permission in db.Permissions on grant.PermissionId equals permission.Id
-                                 where role.UserId == user.Id && role.IsActive && definition.IsActive &&
-                                     (definition.Code != AccessPermissions.CoordinatorRoleCode || role.ReportDefinitionId.HasValue)
-                                 select permission.Code).Distinct().ToListAsync(ct);
-        return new(user.Id, user.DisplayName, user.Email, user.DivisionId, permissions);
+        return user is null ? null : await access.SessionUserAsync(user, ct);
     }
 
     private void SetCsrfCookie()

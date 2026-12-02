@@ -18,7 +18,7 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireReportReadAsync(AccessPermissions.Components, report.OwnerDivisionId, reportId, ct);
+        await access.RequireReportReadAsync(AccessPermissions.Components, ct);
         var versionId = await db.DefinitionVersions.Where(x => x.ReportDefinitionId == reportId)
             .OrderByDescending(x => x.VersionNumber).Select(x => x.Id).FirstOrDefaultAsync(ct);
         if (versionId == Guid.Empty) return Ok(Array.Empty<ComponentItem>());
@@ -32,7 +32,7 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
     {
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Components, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Components, ct);
         if (report.ReceivingDivisionId.HasValue && request.ReceivingDivisionId != report.ReceivingDivisionId)
             throw new TrackingValidationException("Components must use the receiving division configured on the report.");
         var version = await db.DefinitionVersions.Where(x => x.ReportDefinitionId == reportId)

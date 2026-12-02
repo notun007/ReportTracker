@@ -38,6 +38,7 @@ internal static partial class OracleModelConventions
         [typeof(AuditEvent)] = "rt_audit_events",
         [typeof(AppRole)] = "rt_app_roles",
         [typeof(Permission)] = "rt_permissions",
+        [typeof(AccessUiRule)] = "rt_access_ui_rules",
         [typeof(UserRole)] = "rt_user_roles",
         [typeof(RolePermission)] = "rt_role_permissions",
         [typeof(ResponsibilityAssignment)] = "rt_responsibility_assignments",

@@ -17,7 +17,7 @@ public sealed class ReceivingOfficersController(ReportTrackerDbContext db, Track
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         var division = await ValidateDivision(report, divisionId, ct);
         var now = DateTime.UtcNow;
         var assignments = await ActiveAssignments(reportId, divisionId, now).ToListAsync(ct);
@@ -33,7 +33,7 @@ public sealed class ReceivingOfficersController(ReportTrackerDbContext db, Track
     {
         var report = await db.ReportDefinitions.FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireAsync(AccessPermissions.Responsibilities, report.OwnerDivisionId, reportId, ct);
+        await access.RequireAsync(AccessPermissions.Responsibilities, ct);
         await ValidateDivision(report, request.DivisionId, ct);
         if (request.OfficerIds is null || request.OfficerIds.Count > 50 || request.OfficerIds.Distinct().Count() != request.OfficerIds.Count)
             throw new TrackingValidationException("Choose up to 50 different receiving officers.");
