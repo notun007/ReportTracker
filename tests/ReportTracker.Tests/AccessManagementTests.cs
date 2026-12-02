@@ -217,7 +217,8 @@ public sealed class AccessManagementTests
         var otherReport = new ReportDefinition { Code = "OTHER", Name = "Other report", OwnerDivisionId = f.Division.Id, BbRecipient = "BB" };
         var otherTask = new TrackingObligation { ReportCycle = new ReportCycle { ReportDefinition = otherReport, PeriodKey = "2026-12", PeriodLabel = "December" },
             Name = "Other component", Recipient = "BB", AccountableDivisionId = f.Division.Id, Type = ObligationType.Internal };
-        var menu = new AccessUiRule { Key = "Component Submission", GroupId = "submissions", Label = "Assigned work", PermissionCodes = AccessPermissions.ComponentRead };
+        var menu = new AccessUiRule { Key = "Custom directory", GroupId = "directory", Label = "Assigned work",
+            AdministrationScreen = "users", PermissionCodes = AccessPermissions.ComponentRead };
         var control = new AccessUiRule { Key = "submit", PermissionCodes = AccessPermissions.ComponentSubmit };
         f.Task.PrimaryAssigneeId = f.Member.Id;
         f.Db.AddRange(otherTask, menu, control);
@@ -226,9 +227,16 @@ public sealed class AccessManagementTests
         await f.Controller.SaveUserRoles(f.Member.Id, new([role.Id], Convert.ToBase64String(f.Member.RowVersion)), default);
         var access = new TrackingAccess(f.Db, new Actor(f.Member.Id));
         var session = await access.SessionUserAsync(f.Member, default);
-        Assert.Equal("Assigned work", Assert.Single(Assert.Single(session.Navigation!).Items).Label);
+        var item = Assert.Single(Assert.Single(session.Navigation!).Items);
+        Assert.Equal("Assigned work", item.Label);
+        Assert.Equal("users", item.AdministrationScreen);
         Assert.Empty(session.Capabilities!);
         Assert.Equal(f.Task.Id, Assert.Single(await access.AuthorizedObligations().ToListAsync()).Id);
+
+        menu.AdministrationScreen = "roles";
+        await f.Db.SaveChangesAsync();
+        session = await access.SessionUserAsync(f.Member, default);
+        Assert.Equal("roles", Assert.Single(Assert.Single(session.Navigation!).Items).AdministrationScreen);
 
         menu.IsEnabled = false;
         control.PermissionCodes = AccessPermissions.ComponentRead;

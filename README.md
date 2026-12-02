@@ -40,7 +40,7 @@ To regenerate the deployment script:
 
 ```powershell
 dotnet tool restore --tool-manifest dotnet-tools.json
-dotnet tool run dotnet-ef migrations script 0 RemoveUserRoleScope --project src/ReportTracker.Infrastructure --startup-project src/ReportTracker.Api --output database/ReportTracker.Oracle.sql
+dotnet tool run dotnet-ef migrations script 0 ConfigureAdministrationDestinations --project src/ReportTracker.Infrastructure --startup-project src/ReportTracker.Api --output database/ReportTracker.Oracle.sql
 ```
 
 Do not apply migrations automatically during application startup.
@@ -146,6 +146,8 @@ Apply `RemoveUserRoleScope` or `database/20261202_RemoveUserRoleScope.Oracle.sql
 **Access Management → Roles** edits role permissions in `rt_role_permissions`. **Role Assignments** selects roles for each user. `rt_user_roles` stores one row per user and role. Named report responsibilities and component assignments still control the workflows that require them.
 
 Oracle stores permission names, descriptions, groups and Global-only flags in `rt_permissions`. `rt_access_ui_rules` controls menu labels, grouping, order, visibility and the permissions used to display Angular controls. Rows with a `group_id` are menu entries. Other rows are control rules. Set `is_enabled` to `0` to hide a rule. `permission_codes` is a comma-separated list and any matching permission satisfies the rule. `allow_all` makes a rule available to every signed-in user. Keep `key` stable because Angular uses it to open the corresponding screen or control. After updating the database, refresh the browser to reload the session. The API independently authorizes each action using its stable permission code and the relevant workflow rules.
+
+`rt_access_ui_rules.administration_screen` selects the Angular administration screen for a menu entry. Set it to `users`, `access`, `roles`, `divisions`, `recipients`, `departments`, `frequencies`, or `schedules`. Keep the menu's `permission_codes` appropriate for the chosen destination. The visible label is configured separately in `label`. Apply `ConfigureAdministrationDestinations` before deploying the updated API and Angular client.
 
 Administration has three separate screens: **Users** for account maintenance, **Role Assignments** for assigning existing roles, and **Roles** for role permission configuration. The read-only permission catalogue is available within Roles. These screens retain the existing administrator permissions; no additional administrator roles are required. Users can receive multiple roles through a checklist. Named responsibilities and component-team assignments remain separate. The Users screen creates accounts without role assignments; assign access afterwards through Role Assignments. Accounts without roles receive no operational access. User profile changes and role/permission changes are audited. Effective permissions show the roles that grant each permission.
 

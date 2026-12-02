@@ -56,16 +56,16 @@
       {"target":"Reminder Settings","icon":"bell","permissions":["reminders.manage","reports.monitor","administration.manage"]}
     ] },
     { "id": "access-management", "title": "Access Management", "icon": "access", "tone": "violet", "items": [
-      {"target":"Users","icon":"users","permissions":["users.manage"]},
-      {"target":"Role Assignments","icon":"key","permissions":["roles.manage"]},
-      {"target":"Roles","icon":"shield","permissions":["roles.manage","users.manage"]}
+      {"target":"Users","icon":"users","permissions":["users.manage"],"administrationScreen":"users"},
+      {"target":"Role Assignments","icon":"key","permissions":["roles.manage"],"administrationScreen":"access"},
+      {"target":"Roles","icon":"shield","permissions":["roles.manage","users.manage"],"administrationScreen":"roles"}
     ] },
     { "id": "system-configuration", "title": "System Configuration", "icon": "settings", "tone": "slate", "items": [
-      {"target":"Divisions","icon":"building","permissions":["divisions.manage"]},
-      {"target":"Submission Recipients","icon":"recipient","permissions":["administration.manage"]},
-      {"target":"Recipient Departments","icon":"department","permissions":["administration.manage"]},
-      {"target":"Reporting Frequencies","icon":"repeat","permissions":["administration.manage"]},
-      {"target":"Reporting Cycle Rules","icon":"cycle","permissions":["administration.manage"]}
+      {"target":"Divisions","icon":"building","permissions":["divisions.manage"],"administrationScreen":"divisions"},
+      {"target":"Submission Recipients","icon":"recipient","permissions":["administration.manage"],"administrationScreen":"recipients"},
+      {"target":"Recipient Departments","icon":"department","permissions":["administration.manage"],"administrationScreen":"departments"},
+      {"target":"Reporting Frequencies","icon":"repeat","permissions":["administration.manage"],"administrationScreen":"frequencies"},
+      {"target":"Reporting Cycle Rules","icon":"cycle","permissions":["administration.manage"],"administrationScreen":"schedules"}
     ] }
   ],
   "capabilities": {

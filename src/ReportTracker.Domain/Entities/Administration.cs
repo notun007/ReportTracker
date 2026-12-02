@@ -29,6 +29,7 @@ public sealed class AccessUiRule
     public string? GroupTone { get; set; }
     public string? Label { get; set; }
     public string? Icon { get; set; }
+    public string? AdministrationScreen { get; set; }
     public int DisplayOrder { get; set; }
     public string? PermissionCodes { get; set; }
     public bool AllowAll { get; set; }

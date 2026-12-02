@@ -105,6 +105,7 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
         modelBuilder.Entity<Permission>().HasIndex(x => x.Code).IsUnique();
         modelBuilder.Entity<AccessUiRule>().HasKey(x => x.Key);
         modelBuilder.Entity<AccessUiRule>().Property(x => x.Key).HasMaxLength(100);
+        modelBuilder.Entity<AccessUiRule>().Property(x => x.AdministrationScreen).HasMaxLength(30);
         modelBuilder.Entity<AccessUiRule>().HasData(AccessDefaults.UiRules());
         modelBuilder.Entity<UserRole>().HasIndex(x => new { x.UserId, x.RoleId }).IsUnique();
         modelBuilder.Entity<RolePermission>().HasIndex(x => new { x.RoleId, x.PermissionId }).IsUnique();
@@ -138,6 +139,8 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
         modelBuilder.Entity<AuditEvent>().Property(x => x.DataJson).HasColumnType("NCLOB");
 
         modelBuilder.ApplyOracleConventions();
+        modelBuilder.Entity<AccessUiRule>().ToTable(table => table.HasCheckConstraint("ck_rt_access_ui_rules_admin_screen",
+            "\"administration_screen\" IN ('users', 'access', 'roles', 'divisions', 'recipients', 'departments', 'frequencies', 'schedules')"));
         modelBuilder.Entity<AuditEvent>().ToTable(table =>
             table.HasCheckConstraint("ck_rt_audit_events_data_json", "\"data_json\" IS JSON"));
         modelBuilder.Entity<DefinitionVersion>().ToTable(table =>

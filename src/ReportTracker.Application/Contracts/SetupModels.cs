@@ -11,7 +11,7 @@ public sealed record SetupRequest(
 public sealed record SessionUser(Guid Id, string DisplayName, string Email, Guid DivisionId, IReadOnlyList<string> Permissions,
     IReadOnlyList<AccessMenuGroup>? Navigation = null, IReadOnlyList<string>? Capabilities = null);
 public sealed record AccessMenuGroup(string Id, string Title, string Icon, string Tone, IReadOnlyList<AccessMenuItem> Items);
-public sealed record AccessMenuItem(string Title, string Label, string Icon);
+public sealed record AccessMenuItem(string Title, string Label, string Icon, string? AdministrationScreen = null);
 public sealed record SessionResponse(bool SetupRequired, SessionUser? User);
 public sealed record LookupItem(Guid Id, string Name);
 public sealed record DivisionItem(Guid Id, string Code, string Name, bool IsActive);

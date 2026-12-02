@@ -26,6 +26,7 @@ internal sealed record AccessDefaults(AccessPermission[] Permissions, AccessDefa
         foreach (var item in group.Items)
             yield return new AccessUiRule { Key = item.Target, GroupId = group.Id, GroupTitle = group.Title,
                 GroupIcon = group.Icon, GroupTone = group.Tone, Label = item.Target, Icon = item.Icon,
+                AdministrationScreen = item.AdministrationScreen,
                 DisplayOrder = ++order, PermissionCodes = string.Join(',', item.Permissions), AllowAll = item.Permissions.Length == 0 };
 
         foreach (var (key, permissions) in defaults.Capabilities)
@@ -35,5 +36,5 @@ internal sealed record AccessDefaults(AccessPermission[] Permissions, AccessDefa
     public sealed record InitialRole(string Code, string Name, string Description, string[] Permissions,
         bool InstallSeparately = false, bool AssignToOwner = false);
     public sealed record InitialGroup(string Id, string Title, string Icon, string Tone, InitialScreen[] Items);
-    public sealed record InitialScreen(string Target, string Icon, string[] Permissions);
+    public sealed record InitialScreen(string Target, string Icon, string[] Permissions, string? AdministrationScreen = null);
 }

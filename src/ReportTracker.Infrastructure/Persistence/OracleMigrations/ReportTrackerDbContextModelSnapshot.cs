@@ -29,6 +29,11 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         .HasColumnType("NVARCHAR2(100)")
                         .HasColumnName("key");
 
+                    b.Property<string>("AdministrationScreen")
+                        .HasMaxLength(30)
+                        .HasColumnType("NVARCHAR2(30)")
+                        .HasColumnName("administration_screen");
+
                     b.Property<bool>("AllowAll")
                         .HasColumnType("NUMBER(1)")
                         .HasColumnName("allow_all");
@@ -79,7 +84,10 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                     b.HasKey("Key")
                         .HasName("pk_rt_access_ui_rules_key");
 
-                    b.ToTable("rt_access_ui_rules", (string)null);
+                    b.ToTable("rt_access_ui_rules", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_rt_access_ui_rules_admin_screen", "\"administration_screen\" IN ('users', 'access', 'roles', 'divisions', 'recipients', 'departments', 'frequencies', 'schedules')");
+                        });
 
                     b.HasData(
                         new
@@ -295,6 +303,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Users",
+                            AdministrationScreen = "users",
                             AllowAll = false,
                             DisplayOrder = 16,
                             GroupIcon = "access",
@@ -309,6 +318,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Role Assignments",
+                            AdministrationScreen = "access",
                             AllowAll = false,
                             DisplayOrder = 17,
                             GroupIcon = "access",
@@ -323,6 +333,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Roles",
+                            AdministrationScreen = "roles",
                             AllowAll = false,
                             DisplayOrder = 18,
                             GroupIcon = "access",
@@ -337,6 +348,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Divisions",
+                            AdministrationScreen = "divisions",
                             AllowAll = false,
                             DisplayOrder = 19,
                             GroupIcon = "settings",
@@ -351,6 +363,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Submission Recipients",
+                            AdministrationScreen = "recipients",
                             AllowAll = false,
                             DisplayOrder = 20,
                             GroupIcon = "settings",
@@ -365,6 +378,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Recipient Departments",
+                            AdministrationScreen = "departments",
                             AllowAll = false,
                             DisplayOrder = 21,
                             GroupIcon = "settings",
@@ -379,6 +393,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Reporting Frequencies",
+                            AdministrationScreen = "frequencies",
                             AllowAll = false,
                             DisplayOrder = 22,
                             GroupIcon = "settings",
@@ -393,6 +408,7 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         new
                         {
                             Key = "Reporting Cycle Rules",
+                            AdministrationScreen = "schedules",
                             AllowAll = false,
                             DisplayOrder = 23,
                             GroupIcon = "settings",

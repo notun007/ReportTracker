@@ -48,7 +48,7 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
         {
             var first = group.First();
             return new AccessMenuGroup(group.Key, first.GroupTitle ?? group.Key, first.GroupIcon ?? "", first.GroupTone ?? "",
-                group.Select(item => new AccessMenuItem(item.Key, item.Label ?? item.Key, item.Icon ?? "")).ToArray());
+                group.Select(item => new AccessMenuItem(item.Key, item.Label ?? item.Key, item.Icon ?? "", item.AdministrationScreen)).ToArray());
         }).ToArray();
         return new(user.Id, user.DisplayName, user.Email, user.DivisionId, permissions, navigation,
             visible.Where(x => x.GroupId is null).Select(x => x.Key).ToArray());
