@@ -74,14 +74,14 @@ public static class AccessControlSeed
         }
 
         foreach (var component in await db.ComponentDefinitions.AsNoTracking().ToListAsync(ct))
-            foreach (var member in ComponentValidation.Contributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId))
+            foreach (var member in ComponentValidation.AssignedContributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId))
                 Assign(member.UserId, "REPORT_PREPARER");
         foreach (var task in await db.TrackingObligations.AsNoTracking().ToListAsync(ct))
         {
             var code = task.Type == ObligationType.External ? "FINAL_SUBMITTER" : "REPORT_PREPARER";
             Assign(task.PrimaryAssigneeId, code);
             Assign(task.AlternateAssigneeId, code);
-            foreach (var member in ComponentValidation.Contributors(task.ContributorsJson, task.PrimaryAssigneeId, task.AlternateAssigneeId))
+            foreach (var member in ComponentValidation.AssignedContributors(task.ContributorsJson, task.PrimaryAssigneeId, task.AlternateAssigneeId))
                 Assign(member.UserId, code);
         }
         foreach (var responsibility in await db.ResponsibilityAssignments.AsNoTracking().ToListAsync(ct))

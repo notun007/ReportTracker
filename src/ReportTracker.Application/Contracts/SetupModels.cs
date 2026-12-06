@@ -60,7 +60,7 @@ public sealed record ReportComponentRequest(
     Guid ProviderDivisionId, Guid? PrimaryAssigneeId, Guid? AlternateAssigneeId,
     [Range(0, 365)] int DeadlineOffsetDays = 1,
     [MaxLength(200)] IReadOnlyList<ComponentContributorItem>? Contributors = null);
-public sealed record ComponentContributorItem(Guid UserId, string Role);
+public sealed record ComponentContributorItem(Guid UserId, string? Role);
 public sealed record SetComponentContributorsRequest([Required, MaxLength(200)] IReadOnlyList<ComponentContributorItem> Contributors);
 public sealed record ReportItem(Guid Id, string Code, string Name, Guid OwnerDivisionId, string BbRecipient, string Frequency, int CycleCount,
     int ReportTypeId = 2, string ReportTypeName = "None RIT",

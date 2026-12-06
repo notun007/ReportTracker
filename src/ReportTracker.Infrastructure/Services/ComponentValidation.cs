@@ -17,20 +17,28 @@ public static class ComponentValidation
     }
 
     public static async Task<(Guid? Primary, Guid? Deputy)> ValidateContributorsAsync(
-        ReportTrackerDbContext db, Guid divisionId, IReadOnlyList<ComponentContributorItem> contributors, CancellationToken ct)
+        ReportTrackerDbContext db, Guid divisionId, IReadOnlyList<ComponentContributorItem> contributors, CancellationToken ct,
+        bool allowDraft = false)
     {
+        if (allowDraft && contributors.Count == 0) return (null, null);
         if (contributors.Count is < 1 or > 200 || contributors.Any(x => x is null ||
-            x.Role is not ("LeadPreparer" or "Preparer" or "BackupPreparer" or "Reviewer")) ||
-            contributors.Select(x => (x.UserId, x.Role)).Distinct().Count() != contributors.Count ||
-            contributors.Count(x => x.Role == "LeadPreparer") != 1)
-            throw new TrackingValidationException("Assign each role at most once per team member and choose exactly one lead preparer.");
+            !(x.Role is "LeadPreparer" or "Preparer" or "BackupPreparer" or "Reviewer" || allowDraft && x.Role is null)) ||
+            contributors.Select(x => (x.UserId, x.Role)).Distinct().Count() != contributors.Count)
+            throw new TrackingValidationException("Choose valid contributor roles and assign each role at most once per team member.");
+        var leads = contributors.Where(x => x.Role == "LeadPreparer").ToArray();
+        if (leads.Length > 1 || (!allowDraft && leads.Length == 0))
+            throw new TrackingValidationException(allowDraft ? "Clear the current Lead Preparer role before assigning a new one." :
+                "Choose exactly one Lead Preparer.");
         var members = contributors.GroupBy(x => x.UserId).ToArray();
         if (members.Length > 50) throw new TrackingValidationException("Choose up to 50 team members.");
         var ids = members.Select(member => member.Key).ToArray();
         if (await db.Users.CountAsync(x => ids.Contains(x.Id) && x.DivisionId == divisionId && x.IsActive, ct) != ids.Length)
             throw new TrackingValidationException("All contributors must be active team members of the preparing division.");
-        return (contributors.Single(x => x.Role == "LeadPreparer").UserId, null);
+        return (leads.SingleOrDefault()?.UserId, null);
     }
+
+    public static IEnumerable<ComponentContributorItem> AssignedContributors(string? json, Guid? primary, Guid? deputy) =>
+        Contributors(json, primary, deputy).Where(contributor => contributor.Role is not null);
 
     public static async Task ValidateAsync(ReportTrackerDbContext db, string name, string? description,
         Guid preparingDivisionId, Guid receivingDivisionId, Guid? primaryAssigneeId, Guid? alternateAssigneeId, int leadDays, CancellationToken ct,

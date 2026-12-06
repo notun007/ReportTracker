@@ -139,19 +139,17 @@ public sealed class ComponentTeamsTests
     }
 
     [Theory]
-    [InlineData("empty-roles")]
     [InlineData("duplicate-role")]
     [InlineData("unknown-role")]
-    [InlineData("missing-lead")]
+    [InlineData("second-lead")]
     [InlineData("foreign-member")]
     [InlineData("inactive-member")]
     public async Task Direct_member_validation_failure_does_not_change_the_saved_team(string scenario)
     {
         await using var f = await Fixture.Create();
-        var member = scenario == "foreign-member" ? f.ManagerB.Id : scenario == "inactive-member" ? f.Inactive.Id :
-            scenario == "missing-lead" ? f.Preparer.Id : f.ManagerA.Id;
-        string[] roles = scenario == "empty-roles" ? [] : scenario == "duplicate-role" ? ["Preparer", "Preparer"] :
-            scenario == "unknown-role" ? ["Administrator"] : ["Preparer"];
+        var member = scenario == "foreign-member" ? f.ManagerB.Id : scenario == "inactive-member" ? f.Inactive.Id : f.ManagerA.Id;
+        string[] roles = scenario == "duplicate-role" ? ["Preparer", "Preparer"] :
+            scenario == "unknown-role" ? ["Administrator"] : scenario == "second-lead" ? ["LeadPreparer"] : ["Preparer"];
         var previous = f.A1.ContributorsJson;
         await Assert.ThrowsAsync<TrackingValidationException>(() => f.Components(f.ManagerA).SaveTeamMember(f.Report1.Id, f.A1.Id, member, new(roles), default));
         Assert.Equal(previous, f.A1.ContributorsJson); Assert.Equal(f.Preparer.Id, f.A1.PrimaryAssigneeId);
@@ -162,9 +160,59 @@ public sealed class ComponentTeamsTests
     public async Task Direct_remove_preserves_existing_lead_validation_and_reports_a_stale_member()
     {
         await using var f = await Fixture.Create();
+        f.A1.ContributorsJson = JsonSerializer.Serialize(new ComponentContributorItem[]
+            { new(f.Preparer.Id, "LeadPreparer"), new(f.ManagerA.Id, "Preparer") });
+        await f.Db.SaveChangesAsync();
         await Assert.ThrowsAsync<TrackingValidationException>(() => f.Components(f.ManagerA).RemoveTeamMember(f.Report1.Id, f.A1.Id, f.Preparer.Id, default));
-        await Assert.ThrowsAsync<TrackingConflictException>(() => f.Components(f.ManagerA).RemoveTeamMember(f.Report1.Id, f.A1.Id, f.ManagerA.Id, default));
+        await Assert.ThrowsAsync<TrackingConflictException>(() => f.Components(f.ManagerA).RemoveTeamMember(f.Report1.Id, f.A1.Id, f.ManagerB.Id, default));
         Assert.Empty(f.Db.AuditEvents); Assert.Equal(f.Preparer.Id, f.A1.PrimaryAssigneeId);
+    }
+
+    [Fact]
+    public async Task Removing_the_only_unavailable_member_leaves_an_empty_team_without_rewriting_existing_periods()
+    {
+        await using var f = await Fixture.Create();
+        f.Preparer.IsActive = false;
+        await f.Db.SaveChangesAsync();
+        var periodVersion = f.Task.RowVersion.ToArray();
+
+        await f.Components(f.ManagerA).RemoveTeamMember(f.Report1.Id, f.A1.Id, f.Preparer.Id, default);
+        var stored = await f.Db.ComponentDefinitions.AsNoTracking().SingleAsync(x => x.Id == f.A1.Id);
+        var directory = await f.Directory(f.ManagerA);
+        Assert.Empty(directory.Components.Single(x => x.Component.Id == f.A1.Id).Component.Contributors!);
+        Assert.Null(stored.PrimaryAssigneeId);
+        Assert.Null(stored.AlternateAssigneeId);
+        Assert.Equal(f.Preparer.Id, f.Task.PrimaryAssigneeId);
+        Assert.Equal(periodVersion, f.Task.RowVersion);
+        Assert.Equal("ComponentContributorsChanged", (await f.Db.AuditEvents.SingleAsync()).Action);
+    }
+
+    [Fact]
+    public async Task Member_functions_can_be_cleared_and_reassigned_in_separate_edits()
+    {
+        await using var f = await Fixture.Create();
+        var endpoint = f.Components(f.ManagerA);
+        await endpoint.SaveTeamMember(f.Report1.Id, f.A1.Id, f.ManagerA.Id, new(["Preparer", "Reviewer"]), default);
+        var periodVersion = f.Task.RowVersion.ToArray();
+        await endpoint.SaveTeamMember(f.Report1.Id, f.A1.Id, f.Preparer.Id, new([]), default);
+        var draft = (await f.Directory(f.ManagerA)).Components.Single(row => row.Component.Id == f.A1.Id).Component;
+        Assert.Null(draft.PrimaryAssigneeId);
+        Assert.Contains(new ComponentContributorItem(f.Preparer.Id, null), draft.Contributors!);
+        Assert.DoesNotContain(ComponentValidation.AssignedContributors(f.A1.ContributorsJson, null, null), row => row.UserId == f.Preparer.Id);
+
+        await endpoint.SaveTeamMember(f.Report1.Id, f.A1.Id, f.ManagerA.Id, new(["LeadPreparer", "Reviewer"]), default);
+        await endpoint.SaveTeamMember(f.Report1.Id, f.A1.Id, f.Preparer.Id, new(["Preparer"]), default);
+        var directory = await f.Directory(f.ManagerA);
+        var component = directory.Components.Single(row => row.Component.Id == f.A1.Id).Component;
+        Assert.Equal(f.ManagerA.Id, component.PrimaryAssigneeId);
+        Assert.Equal(new[] {
+            new ComponentContributorItem(f.Preparer.Id, "Preparer"),
+            new ComponentContributorItem(f.ManagerA.Id, "LeadPreparer"),
+            new ComponentContributorItem(f.ManagerA.Id, "Reviewer")
+        }.OrderBy(row => row.Role), component.Contributors!.OrderBy(row => row.Role));
+        Assert.Equal(f.Preparer.Id, f.Task.PrimaryAssigneeId);
+        Assert.Equal(periodVersion, f.Task.RowVersion);
+        Assert.Equal(4, await f.Db.AuditEvents.CountAsync());
     }
 
     [Fact]

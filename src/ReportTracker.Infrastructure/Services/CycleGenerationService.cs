@@ -136,7 +136,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 cycle.Obligations.Add(new TrackingObligation { ReportCycleId = cycle.Id, ParentObligationId = main.Id, Type = ObligationType.Internal,
                     Name = component.Name, AccountableDivisionId = component.ProviderDivisionId, PrimaryAssigneeId = component.PrimaryAssigneeId,
                     AlternateAssigneeId = component.AlternateAssigneeId, ReceivingDivisionId = report.ReceivingDivisionId ?? component.ReceivingDivisionId,
-                    ContributorsJson = component.ContributorsJson ?? JsonSerializer.Serialize(ComponentValidation.Contributors(null, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
+                    ContributorsJson = JsonSerializer.Serialize(ComponentValidation.AssignedContributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
                     Recipient = activeDivisions[report.ReceivingDivisionId ?? component.ReceivingDivisionId], OriginalDueAtUtc = componentDueUtc,
                     EffectiveDueAtUtc = componentDueUtc, ReceiptStatus = ReceiptStatus.NotRequired, EvidenceStatus = EvidenceStatus.NotRequired });
                 componentsCreated++;
@@ -212,7 +212,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                     cycle.Obligations.Add(new TrackingObligation { ReportCycleId = cycle.Id, ParentObligationId = main.Id, Type = ObligationType.Internal,
                         Name = component.Name, AccountableDivisionId = component.ProviderDivisionId, PrimaryAssigneeId = component.PrimaryAssigneeId,
                         AlternateAssigneeId = component.AlternateAssigneeId, ReceivingDivisionId = report.ReceivingDivisionId ?? component.ReceivingDivisionId,
-                        ContributorsJson = component.ContributorsJson ?? JsonSerializer.Serialize(ComponentValidation.Contributors(null, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
+                        ContributorsJson = JsonSerializer.Serialize(ComponentValidation.AssignedContributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
                         Recipient = activeDivisions[report.ReceivingDivisionId ?? component.ReceivingDivisionId], OriginalDueAtUtc = dueUtc,
                         EffectiveDueAtUtc = dueUtc, ReceiptStatus = ReceiptStatus.NotRequired,
                         EvidenceStatus = EvidenceStatus.NotRequired } );

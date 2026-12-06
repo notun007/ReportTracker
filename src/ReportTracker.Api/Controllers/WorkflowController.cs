@@ -81,12 +81,15 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
     {
         var component = await LoadTeamComponent(reportId, componentId, ct);
         if (component is null) return NotFound();
-        if (request.Roles is not { Count: > 0 and <= 4 })
-            throw new TrackingValidationException("Choose at least one contributor role for the team member.");
+        if (request.Roles is not { Count: <= 4 } || request.Roles.Any(role => role is null))
+            throw new TrackingValidationException("Choose up to four contributor roles for the team member.");
         var current = ComponentValidation.Contributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId);
+        var updatedMember = request.Roles.Count == 0
+            ? [new ComponentContributorItem(userId, null)]
+            : request.Roles.Select(role => new ComponentContributorItem(userId, role)).ToArray();
         var updated = current.Where(x => x.UserId != userId)
-            .Concat(request.Roles.Select(role => new ComponentContributorItem(userId, role))).ToArray();
-        return Ok(await SaveTeam(reportId, component, updated, ct));
+            .Concat(updatedMember).ToArray();
+        return Ok(await SaveTeam(reportId, component, updated, ct, allowDraft: true));
     }
 
     [HttpDelete("{componentId:guid}/contributors/{userId:guid}")]
@@ -97,7 +100,10 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
         var current = ComponentValidation.Contributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId);
         if (!current.Any(x => x.UserId == userId))
             throw new TrackingConflictException("This team member is no longer assigned. Refresh teams.");
-        return Ok(await SaveTeam(reportId, component, current.Where(x => x.UserId != userId).ToArray(), ct));
+        var remaining = current.Where(x => x.UserId != userId).ToArray();
+        if (remaining.Length > 0 && current.Any(x => x.UserId == userId && x.Role == "LeadPreparer"))
+            throw new TrackingValidationException("Clear the Lead Preparer role before removing this team member.");
+        return Ok(await SaveTeam(reportId, component, remaining, ct, allowDraft: true));
     }
 
     private async Task<ComponentDefinition?> LoadTeamComponent(Guid reportId, Guid componentId, CancellationToken ct)
@@ -114,9 +120,10 @@ public sealed class ComponentsController(ReportTrackerDbContext db, TrackingAcce
         return component;
     }
 
-    private async Task<ComponentItem> SaveTeam(Guid reportId, ComponentDefinition component, IReadOnlyList<ComponentContributorItem> contributors, CancellationToken ct)
+    private async Task<ComponentItem> SaveTeam(Guid reportId, ComponentDefinition component,
+        IReadOnlyList<ComponentContributorItem> contributors, CancellationToken ct, bool allowDraft = false)
     {
-        var (primary, deputy) = await ComponentValidation.ValidateContributorsAsync(db, component.ProviderDivisionId, contributors, ct);
+        var (primary, deputy) = await ComponentValidation.ValidateContributorsAsync(db, component.ProviderDivisionId, contributors, ct, allowDraft);
         var previous = ComponentValidation.Contributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId);
         component.PrimaryAssigneeId = primary;
         component.AlternateAssigneeId = deputy;
