@@ -64,6 +64,8 @@ public sealed class DefinitionVersion : Entity
     public DateOnly EffectiveFrom { get; set; }
     public DateOnly? EffectiveTo { get; set; }
     public Frequency Frequency { get; set; }
+    public Guid? CycleRuleNameId { get; set; }
+    public CycleRuleName? CycleRuleName { get; set; }
     public TimeOnly DueTime { get; set; }
     public int ComponentDeadlineOffsetDays { get; set; } = 1;
     public string TimeZoneId { get; set; } = "Asia/Dhaka";

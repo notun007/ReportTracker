@@ -45,6 +45,7 @@ internal static partial class OracleModelConventions
         [typeof(ScheduleRule)] = "rt_schedule_rules",
         [typeof(ReportingFrequency)] = "rt_reporting_frequencies",
         [typeof(SchedulePreset)] = "rt_schedule_presets",
+        [typeof(CycleRuleName)] = "rt_cycle_rule_names",
         [typeof(StatusAmendment)] = "rt_status_amendments",
         [typeof(ExtensionDecision)] = "rt_extension_decisions",
         [typeof(ReminderPolicy)] = "rt_reminder_policies",

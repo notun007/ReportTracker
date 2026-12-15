@@ -30,6 +30,10 @@ public sealed record SchedulePresetItem(Guid Id, string RuleCode, string Name, i
     IReadOnlyList<WeeklyPresetPeriod>? WeeklyPeriods = null);
 public sealed record SchedulePresetDirectory(IReadOnlyList<SchedulePresetRule> Rules, IReadOnlyList<SchedulePresetItem> Saved);
 public sealed record SchedulePresetPeriod(DateOnly PeriodStart, DateOnly PeriodEnd, DateOnly FinalDeadline);
+public sealed record CycleRuleNameItem(Guid? Id, string Frequency, string Name, string? Calculation, bool IsDefault, string? StartWeekday = null, int? DaysAfterStart = null);
+public sealed record CreateCycleRuleNameRequest([Required] string Frequency, [Required, StringLength(100)] string Name);
+public sealed record ConfigureCycleRuleNameRequest(string? StartWeekday = null, int? DaysAfterStart = null);
+public sealed record CycleRulePreviewItem(int CycleNumber, DateOnly PeriodStart, DateOnly PeriodEnd);
 public sealed record WeeklyPresetPeriod(int StartDay, int? EndDay, int? StartMonth = null, int? EndMonth = null);
 public sealed record CreateSchedulePresetRequest([Required, StringLength(32)] string RuleCode, IReadOnlyList<WeeklyPresetPeriod>? WeeklyPeriods = null);
 public sealed record UserItem(Guid Id, string EmployeeId, string DisplayName, string Email, string? MobileNumber, Guid DivisionId, bool IsActive, IReadOnlyList<string> Roles, string RowVersion = "");
@@ -47,14 +51,14 @@ public sealed record CreateReportRequest(
     Guid? ReceivingDivisionId = null, [MaxLength(100)] IReadOnlyList<ReportComponentRequest>? Components = null,
     Guid? SubmissionRecipientId = null, [MaxLength(20)] IReadOnlyList<Guid>? SubmissionDepartmentIds = null,
     [Range(1, 2)] int ReportTypeId = 2,
-    [Range(0, 365)] int ReportDeadlineOffsetDays = 0);
+    [Range(0, 365)] int ReportDeadlineOffsetDays = 0, Guid? CycleRuleNameId = null);
 public sealed record UpdateReportConfigurationRequest(
     [Required] string Frequency, Guid OwnerDivisionId, Guid? ReceivingDivisionId, Guid? SubmittingDivisionId,
     [Required] string RowVersion,
     string? Code = null, string? Name = null, int? ReportTypeId = null, TimeOnly? DueTime = null,
     int? ReportDeadlineOffsetDays = null, int? ComponentDeadlineOffsetDays = null,
     Guid? SubmissionRecipientId = null, IReadOnlyList<Guid>? SubmissionDepartmentIds = null,
-    string? InstructionReference = null, string? Description = null);
+    string? InstructionReference = null, string? Description = null, Guid? CycleRuleNameId = null);
 public sealed record ReportComponentRequest(
     [Required, StringLength(250)] string Name, [StringLength(1000)] string? Description,
     Guid ProviderDivisionId, Guid? PrimaryAssigneeId, Guid? AlternateAssigneeId,
@@ -68,7 +72,7 @@ public sealed record ReportItem(Guid Id, string Code, string Name, Guid OwnerDiv
     Guid? SubmissionRecipientId = null, IReadOnlyList<Guid>? SubmissionDepartmentIds = null, string? SubmissionDestination = null,
     TimeOnly? DueTime = null, int? ComponentDeadlineOffsetDays = null, string? TimeZoneId = null,
     string? InstructionReference = null, string? Description = null, int ReportDeadlineOffsetDays = 0,
-    string RowVersion = "", bool CanEdit = false, ReportDivisionLocks? DivisionLocks = null);
+    string RowVersion = "", bool CanEdit = false, ReportDivisionLocks? DivisionLocks = null, Guid? CycleRuleNameId = null, DateOnly? EffectiveFrom = null);
 public sealed record ReportDivisionLocks(bool Coordinating, bool Receiving, bool FinalSubmitting);
 public sealed record SubmissionRecipientItem(Guid Id, string Name, IReadOnlyList<LookupItem> Departments);
 public sealed record CreateSubmissionRecipientRequest([Required, StringLength(250)] string Name);
@@ -82,7 +86,7 @@ public sealed record CreateCycleRequest(
     [Required, MinLength(1), MaxLength(100)] IReadOnlyList<CreateObligationRequest> Obligations,
     [Range(2000, 9998)] int? ReportingYear = null);
 public sealed record ReportingCycleItem(Guid Id, string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd,
-    IReadOnlyList<CycleObligationItem> Obligations);
+    IReadOnlyList<CycleObligationItem> Obligations, string CycleRuleName = "Regular Rule");
 public sealed record CycleObligationItem(string Name, string Type, Guid DivisionId, string DivisionName,
     Guid? PrimaryAssigneeId, string? PrimaryAssigneeName, Guid? AlternateAssigneeId, string? AlternateAssigneeName,
     string Recipient, DateTime DueAtUtc, bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null,

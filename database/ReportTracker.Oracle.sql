@@ -1300,3 +1300,76 @@ VALUES (N'20261202162312_ConfigureAdministrationDestinations', N'10.0.10')
 
 COMMIT
 /
+
+ALTER TABLE "rt_definition_versions" ADD "cycle_rule_name_id" RAW(16)
+/
+
+BEGIN
+EXECUTE IMMEDIATE 'CREATE TABLE
+"rt_cycle_rule_names" (
+    "id" RAW(16) NOT NULL,
+    "frequency" NUMBER(10) NOT NULL,
+    "name" NVARCHAR2(100) NOT NULL,
+    "normalized_name" NVARCHAR2(100) NOT NULL,
+    "calculation" NUMBER(10),
+    CONSTRAINT "pk_rt_cycle_rule_names_id" PRIMARY KEY ("id")
+)';
+END;
+/
+
+BEGIN
+INSERT INTO "rt_cycle_rule_names" ("id", "calculation", "frequency", "name", "normalized_name")
+VALUES (HEXTORAW('57E704FA1BE373468CDF2DFA379045D6'), 2, 2, N'Sunday Rule', N'SUNDAY RULE');
+END;
+/
+
+CREATE INDEX "ix_rt_definition_versions_cycle_rule_name_id" ON "rt_definition_versions" ("cycle_rule_name_id")
+/
+
+CREATE UNIQUE INDEX "uq_rt_cycle_rule_names_frequency_normalized_name" ON "rt_cycle_rule_names" ("frequency", "normalized_name")
+/
+
+ALTER TABLE "rt_definition_versions" ADD CONSTRAINT "fk_rt_definition_versions_rt_cycle_rule_names_cycle_rule_name_id" FOREIGN KEY ("cycle_rule_name_id") REFERENCES "rt_cycle_rule_names" ("id")
+/
+
+INSERT INTO "rt_ef_migrations_history" ("MigrationId", "ProductVersion")
+VALUES (N'20261213131242_NamedCycleRules', N'10.0.10')
+/
+
+COMMIT
+/
+
+ALTER TABLE "rt_cycle_rule_names" ADD "start_weekday" NUMBER(10)
+/
+
+UPDATE "rt_cycle_rule_names" SET "start_weekday" = 0 WHERE "calculation" = 2
+/
+
+ALTER TABLE "rt_cycle_rule_names" ADD CONSTRAINT "ck_rt_cycle_rule_names_weekday" CHECK (("calculation" IS NOT NULL AND "calculation" = 2 AND "frequency" = 2 AND "start_weekday" IS NOT NULL AND "start_weekday" BETWEEN 0 AND 6) OR (("calculation" IS NULL OR "calculation" <> 2) AND "start_weekday" IS NULL))
+/
+
+INSERT INTO "rt_ef_migrations_history" ("MigrationId", "ProductVersion")
+VALUES (N'20261215125930_ConfigurableWeeklyStart', N'10.0.10')
+/
+
+COMMIT
+/
+
+ALTER TABLE "rt_cycle_rule_names" DROP CONSTRAINT "ck_rt_cycle_rule_names_weekday"
+/
+
+ALTER TABLE "rt_cycle_rule_names" ADD "days_after_start" NUMBER(10)
+/
+
+UPDATE "rt_cycle_rule_names" SET "days_after_start" = 6 WHERE "calculation" = 2
+/
+
+ALTER TABLE "rt_cycle_rule_names" ADD CONSTRAINT "ck_rt_cycle_rule_names_weekday" CHECK (("calculation" IS NOT NULL AND "calculation" = 2 AND "frequency" = 2 AND "start_weekday" IS NOT NULL AND "start_weekday" BETWEEN 0 AND 6 AND "days_after_start" IS NOT NULL AND "days_after_start" BETWEEN 0 AND 365) OR (("calculation" IS NULL OR "calculation" <> 2) AND "start_weekday" IS NULL AND "days_after_start" IS NULL))
+/
+
+INSERT INTO "rt_ef_migrations_history" ("MigrationId", "ProductVersion")
+VALUES (N'20261215133834_ContinuousWeeklyCycles', N'10.0.10')
+/
+
+COMMIT
+/

@@ -18,7 +18,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
     {
         ValidateYear(year);
         var reports = await db.ReportDefinitions.AsNoTracking().Where(x => x.IsActive && (!reportId.HasValue || x.Id == reportId.Value))
-            .Include(x => x.Versions).OrderBy(x => x.Code).ToListAsync(ct);
+            .Include(x => x.Versions).ThenInclude(x => x.CycleRuleName).OrderBy(x => x.Code).ToListAsync(ct);
         var versionIds = reports.SelectMany(x => x.Versions).Select(x => x.Id).ToArray();
         var savedSchedules = await db.ScheduleRules.AsNoTracking().Where(x => versionIds.Contains(x.DefinitionVersionId))
             .OrderByDescending(x => x.CreatedAtUtc).ToListAsync(ct);
@@ -52,10 +52,17 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             }
             var ruleCode = RuleCode(version.Frequency);
             var preset = presets.FirstOrDefault(x => x.RuleCode == ruleCode);
-            foreach (var period in PeriodsForYear(version.Frequency, year, preset))
+            var schedule = version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom);
+            var periods = schedule is null ? PeriodsForYear(version.Frequency, year, preset)
+                : schedule.Periods(new(year, 1, 1), LastStart(version, new(year, 12, 31)));
+            foreach (var period in periods)
             {
                 var key = $"{report.Id:N}:{period.Key}";
-                var status = existingCycles.TryGetValue(key, out var existingCycle) ? "Existing" : "New";
+                existingCycles.TryGetValue(key, out var existingCycle);
+                if (schedule is not null)
+                    existingCycle ??= existing.FirstOrDefault(x => x.ReportDefinitionId == report.Id &&
+                        x.PeriodStart <= period.End && x.PeriodEnd >= period.Start);
+                var status = existingCycle is null ? "New" : "Existing";
                 var savedMain = existingCycle?.Obligations.FirstOrDefault(x => x.Type == ObligationType.External);
                 var finalDeadline = savedMain is null
                     ? DeadlineDate(period.End, schedules.GetValueOrDefault(version.Id))
@@ -82,7 +89,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
     {
         ValidateYear(year);
         var reports = await db.ReportDefinitions.Where(x => x.IsActive && (!reportId.HasValue || x.Id == reportId.Value))
-            .Include(x => x.Versions).Include(x => x.SubmissionRecipient)
+            .Include(x => x.Versions).ThenInclude(x => x.CycleRuleName).Include(x => x.SubmissionRecipient)
             .Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
             .AsSplitQuery().ToDictionaryAsync(x => x.Id, ct);
         var preview = await PreviewYearAsync(year, reportId, ct);
@@ -155,7 +162,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
     {
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TrackingRules.Dhaka));
         if (throughLocalDate < today || throughLocalDate > today.AddYears(2)) throw new TrackingValidationException("Generate cycles from today through at most two years ahead.");
-        var reports = await db.ReportDefinitions.Where(x => x.IsActive).Include(x => x.Versions).Include(x => x.SubmissionRecipient)
+        var reports = await db.ReportDefinitions.Where(x => x.IsActive).Include(x => x.Versions).ThenInclude(x => x.CycleRuleName).Include(x => x.SubmissionRecipient)
             .Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department).AsSplitQuery().ToListAsync(ct);
         var reportIds = reports.Select(x => x.Id).ToArray();
         var versionIds = reports.SelectMany(x => x.Versions).Select(x => x.Id).ToArray();
@@ -166,7 +173,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             x.EffectiveFromUtc <= DateTime.UtcNow && (!x.EffectiveToUtc.HasValue || x.EffectiveToUtc >= DateTime.UtcNow)).ToListAsync(ct);
         var activeUsers = await db.Users.Where(x => x.IsActive).ToListAsync(ct);
         var activeDivisions = await db.Divisions.Where(x => x.IsActive).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
-        var existing = await db.ReportCycles.Where(x => reportIds.Contains(x.ReportDefinitionId)).Select(x => new { x.ReportDefinitionId, x.PeriodKey }).ToListAsync(ct);
+        var existing = await db.ReportCycles.Where(x => reportIds.Contains(x.ReportDefinitionId)).Select(x => new { x.ReportDefinitionId, x.PeriodKey, x.PeriodStart, x.PeriodEnd }).ToListAsync(ct);
         var existingKeys = existing.Select(x => $"{x.ReportDefinitionId:N}:{x.PeriodKey}").ToHashSet();
         var warnings = new List<string>();
         var cyclesCreated = 0; var componentsCreated = 0;
@@ -189,11 +196,14 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId) ||
                 (c.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.AlternateAssigneeId && x.DivisionId == c.ProviderDivisionId))))
             { warnings.Add($"{report.Code}: one or more components need active preparing/receiving divisions and preparing officers."); continue; }
-            var periods = Periods(version.Frequency, today, throughLocalDate).DistinctBy(x => x.Key).ToList();
+            var schedule = version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom);
+            var periods = schedule is null ? Periods(version.Frequency, today, throughLocalDate)
+                : schedule.Periods(today, LastStart(version, throughLocalDate), includeInProgress: true);
             foreach (var period in periods)
             {
                 var key = $"{report.Id:N}:{period.Key}";
-                if (existingKeys.Contains(key)) continue;
+                if (existingKeys.Contains(key) || (schedule is not null && existing.Any(x => x.ReportDefinitionId == report.Id &&
+                    x.PeriodStart <= period.End && x.PeriodEnd >= period.Start))) continue;
                 var dueDate = DeadlineDate(period.End, schedules.GetValueOrDefault(version.Id));
                 var localDue = DateTime.SpecifyKind(dueDate.ToDateTime(version.DueTime), DateTimeKind.Unspecified);
                 var mainDueUtc = TimeZoneInfo.ConvertTimeToUtc(localDue, TrackingRules.Dhaka);
@@ -310,6 +320,9 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
         return (parts[^1] == "end" ? null : int.Parse(parts[^1], CultureInfo.InvariantCulture),
             parts.Length == 2 ? int.Parse(parts[0], CultureInfo.InvariantCulture) : null);
     }
+
+    private static DateOnly LastStart(DefinitionVersion version, DateOnly through) =>
+        version.EffectiveTo is DateOnly effectiveTo && effectiveTo < through ? effectiveTo : through;
 
     private static IEnumerable<(string Key, string Label, DateOnly Start, DateOnly End)> Periods(Frequency frequency, DateOnly from, DateOnly through)
     {

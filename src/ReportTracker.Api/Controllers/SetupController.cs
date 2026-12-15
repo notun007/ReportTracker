@@ -15,6 +15,15 @@ namespace ReportTracker.Api.Controllers;
 public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess access, IPasswordHasher<AppUser> hasher) : ControllerBase
 {
     private const string MainSenderResponsibility = "MainSender";
+
+    private async Task<CycleRuleName?> ResolveCycleRule(Guid? ruleId, Frequency frequency, CancellationToken ct)
+    {
+        if (ruleId is null || ruleId == Guid.Empty) return null;
+        return await db.CycleRuleNames.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == ruleId && x.Frequency == frequency && x.Calculation != null, ct)
+            ?? throw new TrackingValidationException("Choose a configured cycle rule for this reporting frequency.");
+    }
+
     [HttpGet("lookups")]
     public async Task<IActionResult> Lookups(CancellationToken ct)
     {
@@ -44,7 +53,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 RecipientName = x.SubmissionRecipient != null ? x.SubmissionRecipient.Name : x.BbRecipient,
                 Departments = x.SubmissionDepartments.Select(d => new { d.DepartmentId, d.Department.Name }).ToList(),
                 Version = x.Versions.OrderByDescending(v => v.VersionNumber)
-                    .Select(v => new { v.Id, v.Frequency, v.DueTime, v.ComponentDeadlineOffsetDays, v.TimeZoneId }).FirstOrDefault(),
+                    .Select(v => new { v.Id, v.Frequency, v.DueTime, v.ComponentDeadlineOffsetDays, v.TimeZoneId, v.CycleRuleNameId, v.EffectiveFrom }).FirstOrDefault(),
                 CycleCount = db.ReportCycles.Count(c => c.ReportDefinitionId == x.Id)
             }).ToListAsync(ct);
         var versionIds = reports.Where(x => x.Version is not null).Select(x => x.Version!.Id).ToArray();
@@ -74,7 +83,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 x.Version?.DueTime, x.Version?.ComponentDeadlineOffsetDays, x.Version?.TimeZoneId,
                 x.InstructionReference, x.Description,
                 x.Version is null ? 0 : deadlineOffsets.GetValueOrDefault(x.Version.Id),
-                Convert.ToBase64String(x.RowVersion), x.CanEdit, locks);
+                Convert.ToBase64String(x.RowVersion), x.CanEdit, locks, x.Version?.CycleRuleNameId, x.Version?.EffectiveFrom);
         }));
     }
 
@@ -144,6 +153,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         await ValidateResponsibilities(new ReportResponsibilitiesRequest(request.OwnerDivisionId, request.SubmittingDivisionId ?? Guid.Empty,
             request.PrimarySubmittingAssigneeId ?? Guid.Empty, request.AlternateSubmittingAssigneeId), ct, allowUnassigned: true);
         if (!Enum.TryParse<Frequency>(request.Frequency, out var frequency) || !Enum.IsDefined(frequency)) throw new TrackingValidationException("Choose a valid reporting frequency.");
+        var cycleRule = await ResolveCycleRule(request.CycleRuleNameId, frequency, ct);
         if (request.ReportDeadlineOffsetDays is < 0 or > 365) throw new TrackingValidationException("Report deadline days must be between 0 and 365 calendar days after period end.");
         if (request.ComponentDeadlineOffsetDays is < 0 or > 365) throw new TrackingValidationException("Deadline lead days must be between 0 and 365 days.");
         if (!request.ReceivingDivisionId.HasValue || !await db.Divisions.AnyAsync(x => x.Id == request.ReceivingDivisionId && x.IsActive, ct))
@@ -171,8 +181,10 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (recipient is not null)
             foreach (var departmentId in request.SubmissionDepartmentIds!)
                 report.SubmissionDepartments.Add(new ReportSubmissionDepartment { ReportDefinitionId = report.Id, DepartmentId = departmentId });
-        var version = new DefinitionVersion { ReportDefinitionId = report.Id, VersionNumber = 1, EffectiveFrom = DateOnly.FromDateTime(DateTime.UtcNow),
-            Frequency = frequency, DueTime = request.DueTime ?? new TimeOnly(17, 0),
+        var version = new DefinitionVersion { ReportDefinitionId = report.Id, VersionNumber = 1,
+            EffectiveFrom = DateOnly.FromDateTime(cycleRule?.Calculation == CyclePeriodCalculation.WeekdayBased
+                ? TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TrackingRules.Dhaka) : DateTime.UtcNow),
+            Frequency = frequency, CycleRuleNameId = cycleRule?.Id, DueTime = request.DueTime ?? new TimeOnly(17, 0),
             ComponentDeadlineOffsetDays = request.ComponentDeadlineOffsetDays, TimeZoneId = "Asia/Dhaka" };
         report.Versions.Add(version);
         db.ReportDefinitions.Add(report);
@@ -266,8 +278,24 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             Enum.GetName(frequency) == request.Frequency;
         if (!validFrequency)
             errors["frequency"] = ["Choose a valid reporting frequency."];
-        else if (frequency != version.Frequency && await db.ReportCycles.AnyAsync(x => x.ReportDefinitionId == reportId, ct))
-            errors["frequency"] = ["Frequency is locked because at least one reporting cycle exists."];
+        var cycleRuleNameId = request.CycleRuleNameId == Guid.Empty ? null
+            : request.CycleRuleNameId ?? (frequency == version.Frequency ? version.CycleRuleNameId : null);
+        if (validFrequency)
+        {
+            if ((frequency != version.Frequency || cycleRuleNameId != version.CycleRuleNameId) &&
+                await db.ReportCycles.AnyAsync(x => x.ReportDefinitionId == reportId, ct))
+            {
+                if (frequency != version.Frequency)
+                    errors["frequency"] = ["Frequency is locked because at least one reporting cycle exists."];
+                if (cycleRuleNameId != version.CycleRuleNameId)
+                    errors["cycleRuleNameId"] = ["Cycle rule is locked because a reporting cycle exists."];
+            }
+            else
+            {
+                try { await ResolveCycleRule(cycleRuleNameId, frequency, ct); }
+                catch (TrackingValidationException exception) { errors["cycleRuleNameId"] = [exception.Message]; }
+            }
+        }
 
         async Task CheckDivision(string field, string label, Guid? current, Guid? proposed, string type, string responsibility)
         {
@@ -288,11 +316,11 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             MainSenderResponsibility, "Final Submission");
         if (errors.Count > 0) return BadRequest(new ValidationProblemDetails(errors) { Status = StatusCodes.Status400BadRequest });
 
-        var previous = new { report.Code, report.Name, report.ReportTypeId, version.Frequency, report.OwnerDivisionId,
+        var previous = new { report.Code, report.Name, report.ReportTypeId, version.Frequency, version.CycleRuleNameId, report.OwnerDivisionId,
             report.ReceivingDivisionId, report.SubmittingDivisionId, version.DueTime, ReportDeadlineOffsetDays = previousReportOffset,
             version.ComponentDeadlineOffsetDays, report.SubmissionRecipientId, SubmissionDepartmentIds = previousDepartmentIds,
             report.InstructionReference, report.Description };
-        var current = new { report.Code, Name = name, ReportTypeId = reportTypeId, Frequency = frequency, request.OwnerDivisionId,
+        var current = new { report.Code, Name = name, ReportTypeId = reportTypeId, Frequency = frequency, CycleRuleNameId = cycleRuleNameId, request.OwnerDivisionId,
             request.ReceivingDivisionId, request.SubmittingDivisionId, DueTime = dueTime, ReportDeadlineOffsetDays = reportOffset,
             ComponentDeadlineOffsetDays = componentLead, SubmissionRecipientId = recipient?.Id ?? report.SubmissionRecipientId,
             SubmissionDepartmentIds = destinationChanged ? request.SubmissionDepartmentIds!.Order().ToArray() : previousDepartmentIds,
@@ -328,6 +356,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         }
         if (recipient is not null) ApplyDestination(report, recipient, request.SubmissionDepartmentIds!);
         version.Frequency = frequency;
+        version.CycleRuleNameId = cycleRuleNameId;
         version.DueTime = dueTime;
         version.ComponentDeadlineOffsetDays = componentLead;
         report.Name = name;
@@ -461,6 +490,9 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         await access.RequireReportReadAsync(AccessPermissions.Cycles, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
             .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
+        var versionIds = cycles.Select(x => x.DefinitionVersionId).Distinct().ToArray();
+        var ruleNames = await db.DefinitionVersions.AsNoTracking().Where(x => versionIds.Contains(x.Id) && x.CycleRuleName != null)
+            .ToDictionaryAsync(x => x.Id, x => x.CycleRuleName!.Name, ct);
         var obligations = cycles.SelectMany(x => x.Obligations).ToList();
         var officerIds = obligations.SelectMany(x => new[] { x.PrimaryAssigneeId, x.AlternateAssigneeId })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
@@ -475,7 +507,8 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                     x.PrimaryAssigneeId, officers.GetValueOrDefault(x.PrimaryAssigneeId ?? Guid.Empty),
                     x.AlternateAssigneeId, officers.GetValueOrDefault(x.AlternateAssigneeId ?? Guid.Empty), DisplayRecipient(x, divisions),
                     x.EffectiveDueAtUtc, x.ReceiptStatus != ReceiptStatus.NotRequired, x.EvidenceStatus != EvidenceStatus.NotRequired, x.ReceivingDivisionId,
-                    x.Type == ObligationType.Internal ? ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId) : null)).ToList())).ToList());
+                    x.Type == ObligationType.Internal ? ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId) : null)).ToList(),
+            ruleNames.GetValueOrDefault(cycle.DefinitionVersionId, "Regular Rule"))).ToList());
     }
 
     [HttpPost("reports/{reportId:guid}/cycles")]
@@ -487,10 +520,25 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (report is null) return NotFound();
         await access.RequireAsync(AccessPermissions.Cycles, ct);
         if (request.PeriodStart == default || request.PeriodEnd < request.PeriodStart) throw new TrackingValidationException("Enter a valid reporting period.");
+        var version = report.Versions.OrderByDescending(x => x.VersionNumber).First();
+        var rule = await ResolveCycleRule(version.CycleRuleNameId, version.Frequency, ct);
+        var weeklySchedule = rule?.WeeklySchedule(version.EffectiveFrom);
         var reportingYear = request.ReportingYear ?? request.PeriodStart.Year;
-        if (reportingYear is < 2000 or > 9998 || request.PeriodStart.Year != reportingYear || request.PeriodEnd.Year != reportingYear)
-            throw new TrackingValidationException("Period start and period end must both be within the selected reporting year.");
+        if (reportingYear is < 2000 or > 9998 || request.PeriodStart.Year != reportingYear ||
+            (weeklySchedule is null && request.PeriodEnd.Year != reportingYear))
+            throw new TrackingValidationException("Choose dates within the selected reporting year.");
         var periodKey = request.PeriodKey.Trim();
+        var periodLabel = request.PeriodLabel.Trim();
+        if (weeklySchedule is not null)
+        {
+            if (!weeklySchedule.IsStart(request.PeriodStart) || (version.EffectiveTo is DateOnly last && request.PeriodStart > last))
+                throw new TrackingValidationException("Choose a start date in the report's weekly cycle sequence.");
+            var period = weeklySchedule.Period(request.PeriodStart);
+            if (request.PeriodEnd != period.End)
+                throw new TrackingValidationException("The end date must match the weekly rule's days after start.");
+            periodKey = period.Key;
+            periodLabel = period.Label;
+        }
         if (string.IsNullOrWhiteSpace(periodKey)) throw new TrackingValidationException("Enter a reporting period key.");
         var conflicts = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId &&
                 (x.PeriodKey == periodKey || x.PeriodStart == request.PeriodStart || x.PeriodEnd == request.PeriodEnd ||
@@ -505,9 +553,8 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (conflicts.FirstOrDefault() is { } overlap)
             throw new TrackingConflictException($"The selected reporting period overlaps {overlap.PeriodLabel} ({overlap.PeriodStart:yyyy-MM-dd} to {overlap.PeriodEnd:yyyy-MM-dd}).");
         if (!request.Obligations.Any(x => x.Type == "BB")) throw new TrackingValidationException("Include at least one final submission obligation.");
-        var version = report.Versions.OrderByDescending(x => x.VersionNumber).First();
         var cycle = new ReportCycle { ReportDefinitionId = reportId, DefinitionVersionId = version.Id, PeriodKey = periodKey,
-            PeriodLabel = request.PeriodLabel.Trim(), PeriodStart = request.PeriodStart, PeriodEnd = request.PeriodEnd };
+            PeriodLabel = periodLabel, PeriodStart = request.PeriodStart, PeriodEnd = request.PeriodEnd };
         if (request.Obligations.Count(x => x.Type == "BB") != 1)
             throw new TrackingValidationException("Include exactly one final submission obligation.");
         var mainRequest = request.Obligations.Single(x => x.Type == "BB");

@@ -38,6 +38,7 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
     public DbSet<ScheduleRule> ScheduleRules => Set<ScheduleRule>();
     public DbSet<ReportingFrequency> ReportingFrequencies => Set<ReportingFrequency>();
     public DbSet<SchedulePreset> SchedulePresets => Set<SchedulePreset>();
+    public DbSet<CycleRuleName> CycleRuleNames => Set<CycleRuleName>();
     public DbSet<StatusAmendment> StatusAmendments => Set<StatusAmendment>();
     public DbSet<ExtensionDecision> ExtensionDecisions => Set<ExtensionDecision>();
     public DbSet<ReminderPolicy> ReminderPolicies => Set<ReminderPolicy>();
@@ -95,6 +96,16 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
         modelBuilder.Entity<SchedulePreset>().Property(x => x.PeriodEndDays).HasMaxLength(47);
         modelBuilder.Entity<SchedulePreset>().Property(x => x.WeeklyStartDays).HasMaxLength(35);
         modelBuilder.Entity<SchedulePreset>().HasIndex(x => new { x.RuleCode, x.Version }).IsUnique();
+        modelBuilder.Entity<CycleRuleName>().Property(x => x.Name).HasMaxLength(100);
+        modelBuilder.Entity<CycleRuleName>().Property(x => x.NormalizedName).HasMaxLength(100);
+        modelBuilder.Entity<CycleRuleName>().HasIndex(x => new { x.Frequency, x.NormalizedName }).IsUnique();
+        modelBuilder.Entity<DefinitionVersion>().HasOne(x => x.CycleRuleName).WithMany()
+            .HasForeignKey(x => x.CycleRuleNameId).OnDelete(DeleteBehavior.Restrict);
+        modelBuilder.Entity<CycleRuleName>().HasData(new CycleRuleName
+        {
+            Id = new Guid("fa04e757-e31b-4673-8cdf-2dfa379045d6"), Frequency = ReportTracker.Domain.Enums.Frequency.Weekly,
+            Name = "Sunday Rule", NormalizedName = "SUNDAY RULE", Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = DayOfWeek.Sunday, DaysAfterStart = 6
+        });
         modelBuilder.Entity<ReportCycle>().HasIndex(x => new { x.ReportDefinitionId, x.PeriodKey }).IsUnique();
         modelBuilder.Entity<ReportCycle>().HasIndex(x => new { x.ReportDefinitionId, x.PeriodStart }).IsUnique();
         modelBuilder.Entity<ReportCycle>().HasIndex(x => new { x.ReportDefinitionId, x.PeriodEnd }).IsUnique();
@@ -139,6 +150,9 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
         modelBuilder.Entity<AuditEvent>().Property(x => x.DataJson).HasColumnType("NCLOB");
 
         modelBuilder.ApplyOracleConventions();
+        modelBuilder.Entity<CycleRuleName>().ToTable(table => table.HasCheckConstraint("ck_rt_cycle_rule_names_weekday",
+            "(\"calculation\" IS NOT NULL AND \"calculation\" = 2 AND \"frequency\" = 2 AND \"start_weekday\" IS NOT NULL AND \"start_weekday\" BETWEEN 0 AND 6 AND \"days_after_start\" IS NOT NULL AND \"days_after_start\" BETWEEN 0 AND 365) OR " +
+            "((\"calculation\" IS NULL OR \"calculation\" <> 2) AND \"start_weekday\" IS NULL AND \"days_after_start\" IS NULL)"));
         modelBuilder.Entity<AccessUiRule>().ToTable(table => table.HasCheckConstraint("ck_rt_access_ui_rules_admin_screen",
             "\"administration_screen\" IN ('users', 'access', 'roles', 'divisions', 'recipients', 'departments', 'frequencies', 'schedules')"));
         modelBuilder.Entity<AuditEvent>().ToTable(table =>

@@ -23,7 +23,11 @@ public sealed class OracleModelConventionTests
         using var db = new ReportTrackerDbContext(options);
         var entityTypes = db.Model.GetEntityTypes().ToArray();
 
-        Assert.Equal(39, entityTypes.Length);
+        Assert.Equal(40, entityTypes.Length);
+        var cycleRuleName = db.Model.FindEntityType(typeof(CycleRuleName))!;
+        Assert.Equal("rt_cycle_rule_names", cycleRuleName.GetTableName());
+        Assert.Contains(cycleRuleName.GetIndexes(), index => index.IsUnique &&
+            index.Properties.Select(property => property.Name).SequenceEqual(new[] { nameof(CycleRuleName.Frequency), nameof(CycleRuleName.NormalizedName) }));
         Assert.Equal("rt_access_ui_rules", db.Model.FindEntityType(typeof(AccessUiRule))!.GetTableName());
         var accessSql = new TrackingAccess(db, new Actor(Guid.NewGuid())).AuthorizedObligations().ToQueryString();
         Assert.Contains("rt_user_roles", accessSql);
