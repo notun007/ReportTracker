@@ -123,5 +123,43 @@ public sealed class ReportingFrequencyLookupTests
         }
     }
 
+    [Fact]
+    public async Task Daily_rule_can_be_listed_previewed_and_saved_without_a_frequency_row()
+    {
+        await using var db = new ReportTrackerDbContext(new DbContextOptionsBuilder<ReportTrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var user = new AppUser { EmployeeId = "ADMIN", DisplayName = "Administrator", Email = "admin@example.test" };
+        var role = new AppRole { Name = "System Administrator" };
+        var permission = new Permission { Code = "administration.manage", Name = "Manage administration" };
+        db.AddRange(user, role, permission,
+            new UserRole { UserId = user.Id, RoleId = role.Id },
+            new RolePermission { RoleId = role.Id, PermissionId = permission.Id },
+            new ReportingFrequency { Code = "weekly", Name = "Calendar week", DisplayOrder = 1 });
+        await db.SaveChangesAsync();
+        var controller = new SchedulePresetsController(db, new TrackingAccess(db, new Actor(user.Id)));
+
+        var listed = await controller.List(default);
+        var directory = Assert.IsType<SchedulePresetDirectory>(Assert.IsType<OkObjectResult>(listed.Result).Value);
+        Assert.Equal(new[] { "Daily", "Calendar week" }, directory.Rules.Select(rule => rule.Name));
+
+        var preview = await controller.Preview("daily", new DateOnly(2028, 2, 15), default);
+        var rows = Assert.IsType<SchedulePresetPeriod[]>(Assert.IsType<OkObjectResult>(preview.Result).Value);
+        var expected = Enumerable.Range(1, 29).Select(day => new DateOnly(2028, 2, day));
+        Assert.Equal(expected.Select(date => new SchedulePresetPeriod(date, date, date)), rows);
+
+        var created = await controller.Create(new CreateSchedulePresetRequest("daily"), default);
+        var result = Assert.IsType<ObjectResult>(created.Result);
+        Assert.Equal(201, result.StatusCode);
+        var preset = Assert.IsType<SchedulePresetItem>(result.Value);
+        Assert.Equal("daily", preset.RuleCode);
+        Assert.Equal("Same day", preset.FinalDeadline);
+        Assert.Null(preset.WeeklyPeriods);
+
+        var reloaded = await controller.List(default);
+        var saved = Assert.IsType<SchedulePresetDirectory>(Assert.IsType<OkObjectResult>(reloaded.Result).Value);
+        Assert.Equal(preset, Assert.Single(saved.Saved));
+        await Assert.ThrowsAsync<TrackingConflictException>(() => controller.Create(new CreateSchedulePresetRequest("daily"), default));
+    }
+
     private sealed record Actor(Guid UserId) : ICurrentUser;
 }

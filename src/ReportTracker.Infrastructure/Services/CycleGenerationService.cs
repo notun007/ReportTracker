@@ -33,6 +33,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
         var existingCycles = existing.GroupBy(x => $"{x.ReportDefinitionId:N}:{x.PeriodKey}")
             .ToDictionary(x => x.Key, x => x.First());
         var items = new List<YearlyCyclePlanItem>();
+        YearlyCyclePreviewSchedule? previewSchedule = null;
 
         foreach (var report in reports)
         {
@@ -44,7 +45,12 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                     "Skipped", "No report definition version is effective for this year."));
                 continue;
             }
-            if (version.Frequency is Frequency.AdHoc or Frequency.Daily)
+            var supportsYearlyGeneration = version.Frequency is not (Frequency.AdHoc or Frequency.Daily);
+            if (reportId.HasValue)
+                previewSchedule = new(version.Frequency.ToString(), supportsYearlyGeneration
+                    ? version.CycleRuleName?.Name ?? "Regular Rule"
+                    : null);
+            if (!supportsYearlyGeneration)
             {
                 items.Add(new(report.Id, report.Code, report.Name, version.Frequency.ToString(), $"{year}", $"{year}", new(year, 1, 1), new(year, 12, 31),
                     "Skipped", version.Frequency == Frequency.AdHoc ? "Ad-hoc reports are not generated yearly." : "Daily bulk generation is not supported."));
@@ -81,7 +87,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             }
         }
         return new(year, reports.Count, items.Count(x => x.Status != "Skipped"), items.Count(x => x.Status == "New"),
-            items.Count(x => x.Status == "Existing"), items.Count(x => x.Status == "Skipped"), items);
+            items.Count(x => x.Status == "Existing"), items.Count(x => x.Status == "Skipped"), items, previewSchedule);
     }
 
     public async Task<YearlyCycleGenerationResult> GenerateYearAsync(int year, Guid? reportId,

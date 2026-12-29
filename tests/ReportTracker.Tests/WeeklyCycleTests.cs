@@ -121,8 +121,10 @@ public sealed class WeeklyCycleTests
             OwnerDivisionId = division.Id, SubmittingDivisionId = division.Id };
         var rule = new CycleRuleName { Frequency = Frequency.Weekly, Name = weekday + " Rule", NormalizedName = weekday.ToString().ToUpperInvariant() + " RULE",
             Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = weekday, DaysAfterStart = daysAfterStart };
+        report.Versions.Add(new DefinitionVersion { Frequency = Frequency.Monthly, EffectiveFrom = new(2025, 1, 1),
+            EffectiveTo = new(2025, 12, 31), VersionNumber = 1, DueTime = new(17, 0) });
         report.Versions.Add(new DefinitionVersion { Frequency = Frequency.Weekly, EffectiveFrom = new(2026, 11, 3),
-            VersionNumber = 1, CycleRuleNameId = rule.Id, DueTime = new(17, 0) });
+            VersionNumber = 2, CycleRuleNameId = rule.Id, DueTime = new(17, 0) });
         db.AddRange(division, officer, report, rule, new ResponsibilityAssignment
         {
             ReportDefinitionId = report.Id, DivisionId = division.Id, PrimaryAssigneeId = officer.Id,
@@ -130,7 +132,13 @@ public sealed class WeeklyCycleTests
         });
         await db.SaveChangesAsync();
 
+        var historicalPreview = await generator.PreviewYearAsync(2025, report.Id, default);
+        Assert.Equal("Monthly", historicalPreview.Schedule?.Frequency);
+        Assert.Equal("Regular Rule", historicalPreview.Schedule?.CycleRuleName);
+
         var preview = await generator.PreviewYearAsync(2026, report.Id, default);
+        Assert.Equal("Weekly", preview.Schedule?.Frequency);
+        Assert.Equal(rule.Name, preview.Schedule?.CycleRuleName);
         Assert.Equal(new DateOnly(2026, 11, firstDay), preview.Items[0].PeriodStart);
         Assert.Equal(firstKey, preview.Items[0].PeriodKey);
         Assert.Equal(new DateOnly(endYear, endMonth, endDay), preview.Items[^1].PeriodEnd);

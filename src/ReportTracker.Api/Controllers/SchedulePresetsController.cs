@@ -16,8 +16,12 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
     private sealed record ScheduleRuleDetails(string Code, string ReportingPeriod, string FinalDeadline,
         int MonthsPerPeriod, string PeriodEndDays, int DeadlineMonthOffset, int? FixedDeadlineDay);
 
+    private const string DailyCode = "daily";
+    private const string DailyName = "Daily";
+
     private static readonly ScheduleRuleDetails[] Rules =
     [
+        new(DailyCode, "Each calendar day", "Same day", 1, DailyCode, 0, null),
         new("weekly", "1–7, 8–15, 16–21, 22–month end", "7th, 15th, 21st, and month end", 1, "7,15,21,end", 0, null),
         new("twice-monthly", "1–15 and 16–month end", "15th and month end", 1, "15,end", 0, null),
         new("monthly", "Full calendar month", "10th of the following month", 1, "end", 1, 10),
@@ -32,13 +36,16 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
         await access.RequireAsync(AccessPermissions.Reference, ct);
         var saved = await db.SchedulePresets.AsNoTracking()
             .OrderBy(x => x.DisplayOrder).ThenBy(x => x.Name).ThenByDescending(x => x.Version).ToListAsync(ct);
-        var frequencies = await db.ReportingFrequencies.AsNoTracking()
-            .OrderBy(frequency => frequency.DisplayOrder).ThenBy(frequency => frequency.Code).ToListAsync(ct);
-        var rules = frequencies.Join(Rules, frequency => frequency.Code, rule => rule.Code, (frequency, rule) =>
-            new SchedulePresetRule(frequency.Code, frequency.Name, frequency.DisplayOrder, rule.ReportingPeriod,
-                rule.FinalDeadline, rule.MonthsPerPeriod, rule.PeriodEndDays, rule.DeadlineMonthOffset, rule.FixedDeadlineDay))
-            .ToArray();
-        return Ok(new SchedulePresetDirectory(rules, saved.Select(ToItem).ToArray()));
+        var frequencies = await db.ReportingFrequencies.AsNoTracking().ToListAsync(ct);
+        var rules = from rule in Rules
+                    join frequency in frequencies on rule.Code equals frequency.Code into configured
+                    from frequency in configured.DefaultIfEmpty()
+                    where frequency is not null || rule.Code == DailyCode
+                    let displayOrder = frequency?.DisplayOrder ?? 0
+                    orderby displayOrder, rule.Code
+                    select new SchedulePresetRule(rule.Code, frequency?.Name ?? DailyName, displayOrder, rule.ReportingPeriod,
+                        rule.FinalDeadline, rule.MonthsPerPeriod, rule.PeriodEndDays, rule.DeadlineMonthOffset, rule.FixedDeadlineDay);
+        return Ok(new SchedulePresetDirectory(rules.ToArray(), saved.Select(ToItem).ToArray()));
     }
 
     [HttpGet("preview")]
@@ -47,6 +54,15 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
         await access.RequireAsync(AccessPermissions.Reference, ct);
         var rule = FindRule(ruleCode);
         if (month.Year is < 2000 or > 9998) throw new TrackingValidationException("Choose a preview month between 2000 and 9998.");
+        if (rule.Code == DailyCode)
+        {
+            var days = Enumerable.Range(1, DateTime.DaysInMonth(month.Year, month.Month)).Select(day =>
+            {
+                var date = new DateOnly(month.Year, month.Month, day);
+                return new SchedulePresetPeriod(date, date, date);
+            });
+            return Ok(days.ToArray());
+        }
         var firstMonth = ((month.Month - 1) / rule.MonthsPerPeriod) * rule.MonthsPerPeriod + 1;
         var start = new DateOnly(month.Year, firstMonth, 1);
         var lastMonth = start.AddMonths(rule.MonthsPerPeriod - 1);
@@ -94,15 +110,17 @@ public sealed class SchedulePresetsController(ReportTrackerDbContext db, Trackin
                 configuredPeriods.Select((period, index) => HasValidDays(rule, period, index)).Contains(false))
                 throw new TrackingValidationException($"Enter {periodCount} periods with valid start and end dates for the report cycle.");
         }
-        var frequency = await db.ReportingFrequencies.AsNoTracking().SingleOrDefaultAsync(x => x.Code == rule.Code, ct)
-            ?? throw new TrackingValidationException("Choose one of the available report cycles.");
+        var frequency = await db.ReportingFrequencies.AsNoTracking().SingleOrDefaultAsync(x => x.Code == rule.Code, ct);
+        if (frequency is null && rule.Code != DailyCode)
+            throw new TrackingValidationException("Choose one of the available report cycles.");
         var latestVersion = await db.SchedulePresets.Where(x => x.RuleCode == rule.Code).MaxAsync(x => (int?)x.Version, ct) ?? 0;
         if (latestVersion > 0 && configuredPeriods is null)
             throw new TrackingConflictException("This schedule preset has already been saved.");
 
         var preset = new SchedulePreset
         {
-            RuleCode = rule.Code, Name = frequency.Name, DisplayOrder = frequency.DisplayOrder, Version = latestVersion + 1, MonthsPerPeriod = rule.MonthsPerPeriod,
+            RuleCode = rule.Code, Name = frequency?.Name ?? DailyName, DisplayOrder = frequency?.DisplayOrder ?? 0,
+            Version = latestVersion + 1, MonthsPerPeriod = rule.MonthsPerPeriod,
             PeriodEndDays = rule.PeriodEndDays, DeadlineMonthOffset = rule.DeadlineMonthOffset, FixedDeadlineDay = rule.FixedDeadlineDay
         };
         if (configuredPeriods is not null)
