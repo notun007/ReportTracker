@@ -2060,6 +2060,10 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         .HasColumnType("TIMESTAMP(6)")
                         .HasColumnName("updated_at_utc");
 
+                    b.Property<bool>("UseSameResponsibleDivision")
+                        .HasColumnType("NUMBER(1)")
+                        .HasColumnName("use_same_responsible_division");
+
                     b.HasKey("Id")
                         .HasName("pk_rt_report_definitions_id");
 

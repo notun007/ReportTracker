@@ -231,6 +231,98 @@ public sealed class DivisionResponsibilityTests
         Assert.False(await db.ReportDefinitions.AnyAsync(x => x.Code == "INVALID"));
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task Report_creation_saves_the_requested_components_and_responsible_divisions(bool single, bool sameDivision)
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var coordinator = f.C.Id;
+        var receiver = sameDivision ? coordinator : f.B.Id;
+        var submitter = sameDivision ? coordinator : f.D.Id;
+        var preparer = sameDivision ? coordinator : f.A.Id;
+        var request = new CreateReportRequest("NEWFLOW", " New workflow report ", null, coordinator, "BB", null, "Monthly",
+            SubmittingDivisionId: submitter, ReceivingDivisionId: receiver,
+            Components: single ? [new(" New workflow report ", null, preparer, null, null)] : [],
+            UseSameResponsibleDivision: sameDivision);
+        var controller = Controller(db, f.Coordinator.Id);
+
+        Assert.IsType<CreatedResult>(await controller.CreateReport(request, default));
+
+        var report = await db.ReportDefinitions.Include(x => x.Versions).SingleAsync(x => x.Code == "NEWFLOW");
+        Assert.Equal(coordinator, report.OwnerDivisionId);
+        Assert.Equal(receiver, report.ReceivingDivisionId);
+        Assert.Equal(submitter, report.SubmittingDivisionId);
+        Assert.Equal(sameDivision, report.UseSameResponsibleDivision);
+        var version = Assert.Single(report.Versions);
+        var components = await db.ComponentDefinitions.Where(x => x.DefinitionVersionId == version.Id).ToListAsync();
+        if (single)
+        {
+            var component = Assert.Single(components);
+            Assert.Equal(report.Name, component.Name);
+            Assert.Equal(preparer, component.ProviderDivisionId);
+            Assert.Equal(receiver, component.ReceivingDivisionId);
+            Assert.Null(component.PrimaryAssigneeId);
+        }
+        else
+        {
+            Assert.Empty(components);
+        }
+        Assert.False(await db.ResponsibilityAssignments.AnyAsync(x => x.ReportDefinitionId == report.Id));
+        var reports = Assert.IsAssignableFrom<IEnumerable<ReportItem>>(Assert.IsType<OkObjectResult>(await controller.Reports(default)).Value);
+        Assert.Equal(sameDivision, Assert.Single(reports, item => item.Id == report.Id).UseSameResponsibleDivision);
+    }
+
+    [Fact]
+    public async Task Shared_division_creation_rejects_mismatches_without_saving_a_report()
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var request = new CreateReportRequest("MISMATCH", "Mismatched divisions", null, f.C.Id, "BB", null, "Monthly",
+            SubmittingDivisionId: f.C.Id, ReceivingDivisionId: f.C.Id, UseSameResponsibleDivision: true);
+        var controller = Controller(db, f.Coordinator.Id);
+
+        await Assert.ThrowsAsync<TrackingValidationException>(() => controller.CreateReport(request with { ReceivingDivisionId = f.B.Id }, default));
+        await Assert.ThrowsAsync<TrackingValidationException>(() => controller.CreateReport(request with
+        {
+            Components = [new(request.Name, null, f.A.Id, null, null)]
+        }, default));
+        Assert.False(await db.ReportDefinitions.AnyAsync(x => x.Code == "MISMATCH"));
+    }
+
+    [Fact]
+    public async Task Shared_division_update_requires_matching_divisions_and_preserves_assignment_locks()
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        f.Report.UseSameResponsibleDivision = true;
+        f.Report.ReceivingDivisionId = f.C.Id;
+        await db.SaveChangesAsync();
+        var controller = Controller(db, f.Coordinator.Id);
+        var request = new UpdateReportConfigurationRequest("Monthly", f.A.Id, f.A.Id, f.D.Id,
+            Convert.ToBase64String(f.Report.RowVersion));
+
+        var mismatch = Assert.IsType<BadRequestObjectResult>(await controller.UpdateReportConfiguration(f.Report.Id, request, default));
+        Assert.Contains("same division", Assert.Single(Assert.IsType<ValidationProblemDetails>(mismatch.Value).Errors["submittingDivisionId"]));
+        Assert.Equal(f.C.Id, f.Report.OwnerDivisionId);
+        Assert.Equal(f.D.Id, f.Report.SubmittingDivisionId);
+
+        var shared = request with { SubmittingDivisionId = f.A.Id };
+        var locked = Assert.IsType<BadRequestObjectResult>(await controller.UpdateReportConfiguration(f.Report.Id, shared, default));
+        Assert.Contains("locked", Assert.Single(Assert.IsType<ValidationProblemDetails>(locked.Value).Errors["submittingDivisionId"]));
+        var assignment = await db.ResponsibilityAssignments.SingleAsync(x => x.ReportDefinitionId == f.Report.Id);
+        assignment.EffectiveToUtc = DateTime.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+
+        Assert.IsType<NoContentResult>(await controller.UpdateReportConfiguration(f.Report.Id, shared, default));
+        Assert.Equal(f.A.Id, f.Report.OwnerDivisionId);
+        Assert.Equal(f.A.Id, f.Report.ReceivingDivisionId);
+        Assert.Equal(f.A.Id, f.Report.SubmittingDivisionId);
+    }
+
     [Fact]
     public async Task New_components_are_required_and_historical_optional_obligations_do_not_block_readiness()
     {

@@ -38,6 +38,7 @@ public sealed class ReportDefinition : Entity
     public Guid OwnerDivisionId { get; set; }
     public Guid? SubmittingDivisionId { get; set; }
     public Guid? ReceivingDivisionId { get; set; }
+    public bool UseSameResponsibleDivision { get; set; }
     public required string BbRecipient { get; set; }
     public Guid? SubmissionRecipientId { get; set; }
     public SubmissionRecipient? SubmissionRecipient { get; set; }

@@ -48,7 +48,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             .OrderBy(x => x.Name).Select(x => new
             {
                 x.Id, x.Code, x.Name, x.ReportTypeId, ReportTypeName = x.ReportTypeId == 1 ? "RIT" : "None RIT", x.OwnerDivisionId, x.SubmittingDivisionId, x.ReceivingDivisionId, x.BbRecipient,
-                x.SubmissionRecipientId, x.InstructionReference, x.Description, x.RowVersion,
+                x.SubmissionRecipientId, x.InstructionReference, x.Description, x.RowVersion, x.UseSameResponsibleDivision,
                 CanEdit = x.IsActive && canEdit,
                 RecipientName = x.SubmissionRecipient != null ? x.SubmissionRecipient.Name : x.BbRecipient,
                 Departments = x.SubmissionDepartments.Select(d => new { d.DepartmentId, d.Department.Name }).ToList(),
@@ -83,7 +83,8 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 x.Version?.DueTime, x.Version?.ComponentDeadlineOffsetDays, x.Version?.TimeZoneId,
                 x.InstructionReference, x.Description,
                 x.Version is null ? 0 : deadlineOffsets.GetValueOrDefault(x.Version.Id),
-                Convert.ToBase64String(x.RowVersion), x.CanEdit, locks, x.Version?.CycleRuleNameId, x.Version?.EffectiveFrom);
+                Convert.ToBase64String(x.RowVersion), x.CanEdit, locks, x.Version?.CycleRuleNameId, x.Version?.EffectiveFrom,
+                x.UseSameResponsibleDivision);
         }));
     }
 
@@ -158,12 +159,17 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (request.ComponentDeadlineOffsetDays is < 0 or > 365) throw new TrackingValidationException("Deadline lead days must be between 0 and 365 days.");
         if (!request.ReceivingDivisionId.HasValue || !await db.Divisions.AnyAsync(x => x.Id == request.ReceivingDivisionId && x.IsActive, ct))
             throw new TrackingValidationException("Choose an active receiving division for the report's components.");
+        if (request.UseSameResponsibleDivision &&
+            (request.ReceivingDivisionId != request.OwnerDivisionId || request.SubmittingDivisionId != request.OwnerDivisionId))
+            throw new TrackingValidationException("Choose the same division for coordinating, receiving, and final submission.");
         var components = (request.Components ?? []).ToList();
         if (components.Count > 100) throw new TrackingValidationException("A report can contain at most 100 components.");
         for (var i = 0; i < components.Count; i++)
         {
             var component = components[i];
             if (component is null) throw new TrackingValidationException("Every component must contain its configuration.");
+            if (request.UseSameResponsibleDivision && component.ProviderDivisionId != request.OwnerDivisionId)
+                throw new TrackingValidationException("Choose the shared responsible division as the component's preparing division.");
             if (component.Contributors is { Count: > 0 })
             {
                 var (primary, deputy) = await ComponentValidation.ValidateContributorsAsync(db, component.ProviderDivisionId, component.Contributors, ct);
@@ -176,6 +182,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             throw new TrackingValidationException("Component names must be unique within a report.");
         var report = new ReportDefinition { Code = request.Code.Trim().ToUpperInvariant(), Name = request.Name.Trim(), ReportTypeId = request.ReportTypeId, Description = request.Description?.Trim(),
             OwnerDivisionId = request.OwnerDivisionId, SubmittingDivisionId = request.SubmittingDivisionId, ReceivingDivisionId = request.ReceivingDivisionId,
+            UseSameResponsibleDivision = request.UseSameResponsibleDivision,
             BbRecipient = recipient?.Name ?? request.BbRecipient!.Trim(), SubmissionRecipientId = recipient?.Id,
             InstructionReference = request.InstructionReference?.Trim() };
         if (recipient is not null)
@@ -211,7 +218,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 PrimaryAssigneeId = primaryAssigneeId, AlternateAssigneeId = request.AlternateSubmittingAssigneeId,
                 ResponsibilityType = "MainSender", EffectiveFromUtc = DateTime.UtcNow });
         Audit(nameof(ReportDefinition), report.Id, "ReportCreated", new { report.Code, report.Name, report.SubmissionRecipientId,
-            request.SubmissionDepartmentIds, request.ReportDeadlineOffsetDays, request.ComponentDeadlineOffsetDays });
+            request.SubmissionDepartmentIds, request.ReportDeadlineOffsetDays, request.ComponentDeadlineOffsetDays, report.UseSameResponsibleDivision });
         await db.SaveChangesAsync(ct);
         return Created($"/api/setup/reports/{report.Id}", new { report.Id });
     }
@@ -314,6 +321,15 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             TrackingAccess.ComponentReceiverResponsibility, "Report Receiver");
         await CheckDivision("submittingDivisionId", "Final Submitting Division", report.SubmittingDivisionId, request.SubmittingDivisionId,
             MainSenderResponsibility, "Final Submission");
+        var divisionsChanged = request.OwnerDivisionId != report.OwnerDivisionId || request.ReceivingDivisionId != report.ReceivingDivisionId ||
+            request.SubmittingDivisionId != report.SubmittingDivisionId;
+        if (report.UseSameResponsibleDivision && divisionsChanged)
+        {
+            if (request.ReceivingDivisionId != request.OwnerDivisionId)
+                errors.TryAdd("receivingDivisionId", ["Choose the same division for coordinating and receiving."]);
+            if (request.SubmittingDivisionId != request.OwnerDivisionId)
+                errors.TryAdd("submittingDivisionId", ["Choose the same division for coordinating and final submission."]);
+        }
         if (errors.Count > 0) return BadRequest(new ValidationProblemDetails(errors) { Status = StatusCodes.Status400BadRequest });
 
         var previous = new { report.Code, report.Name, report.ReportTypeId, version.Frequency, version.CycleRuleNameId, report.OwnerDivisionId,

@@ -51,7 +51,7 @@ public sealed record CreateReportRequest(
     Guid? ReceivingDivisionId = null, [MaxLength(100)] IReadOnlyList<ReportComponentRequest>? Components = null,
     Guid? SubmissionRecipientId = null, [MaxLength(20)] IReadOnlyList<Guid>? SubmissionDepartmentIds = null,
     [Range(1, 2)] int ReportTypeId = 2,
-    [Range(0, 365)] int ReportDeadlineOffsetDays = 0, Guid? CycleRuleNameId = null);
+    [Range(0, 365)] int ReportDeadlineOffsetDays = 0, Guid? CycleRuleNameId = null, bool UseSameResponsibleDivision = false);
 public sealed record UpdateReportConfigurationRequest(
     [Required] string Frequency, Guid OwnerDivisionId, Guid? ReceivingDivisionId, Guid? SubmittingDivisionId,
     [Required] string RowVersion,
@@ -72,7 +72,8 @@ public sealed record ReportItem(Guid Id, string Code, string Name, Guid OwnerDiv
     Guid? SubmissionRecipientId = null, IReadOnlyList<Guid>? SubmissionDepartmentIds = null, string? SubmissionDestination = null,
     TimeOnly? DueTime = null, int? ComponentDeadlineOffsetDays = null, string? TimeZoneId = null,
     string? InstructionReference = null, string? Description = null, int ReportDeadlineOffsetDays = 0,
-    string RowVersion = "", bool CanEdit = false, ReportDivisionLocks? DivisionLocks = null, Guid? CycleRuleNameId = null, DateOnly? EffectiveFrom = null);
+    string RowVersion = "", bool CanEdit = false, ReportDivisionLocks? DivisionLocks = null, Guid? CycleRuleNameId = null,
+    DateOnly? EffectiveFrom = null, bool UseSameResponsibleDivision = false);
 public sealed record ReportDivisionLocks(bool Coordinating, bool Receiving, bool FinalSubmitting);
 public sealed record SubmissionRecipientItem(Guid Id, string Name, IReadOnlyList<LookupItem> Departments);
 public sealed record CreateSubmissionRecipientRequest([Required, StringLength(250)] string Name);
