@@ -33,7 +33,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var assigned = await assignedIds.ToHashSetAsync(ct);
         var incoming = await access.AssignedReceivingObligations().Select(x => x.Id).ToHashSetAsync(ct);
         var coordinated = await access.CoordinatedReportIds().ToHashSetAsync(ct);
-        var divisionIds = rows.SelectMany(x => new Guid?[] { x.AccountableDivisionId, x.ReceivingDivisionId })
+        var divisionIds = rows.SelectMany(x => new Guid?[] { x.AccountableDivisionId, ResolveReceivingDivisionId(x) })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
@@ -53,7 +53,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
             .Include(x => x.SendingEvents).FirstOrDefaultAsync(x => x.Id == id, ct);
         if (row is null) return null;
         var owner = await db.Users.Where(x => x.Id == row.PrimaryAssigneeId).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
-        var divisionIds = new Guid?[] { row.AccountableDivisionId, row.ReceivingDivisionId }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
+        var divisionIds = new Guid?[] { row.AccountableDivisionId, ResolveReceivingDivisionId(row) }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         var readiness = await LoadReadinessAsync([row], ct);
         return ToDto(row, owner ?? "Unassigned", await access.AuthorizedObligations(true).AnyAsync(x => x.Id == id, ct), DateTime.UtcNow,
@@ -64,9 +64,16 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
     public async Task<bool> RecordSendingAsync(Guid obligationId, RecordSendingCommand command, CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        TrackingRules.ValidateSending(command, DateTime.UtcNow);
         var obligation = await access.AuthorizedObligations(true).FirstOrDefaultAsync(x => x.Id == obligationId, ct);
         if (obligation is null) return false;
+        if (obligation.Type == ObligationType.Internal)
+        {
+            var divisionName = ResolveReceivingDivisionId(obligation) is Guid divisionId
+                ? await db.Divisions.AsNoTracking().Where(x => x.Id == divisionId).Select(x => x.Name).SingleOrDefaultAsync(ct)
+                : null;
+            command = command with { Recipient = divisionName ?? obligation.Recipient };
+        }
+        TrackingRules.ValidateSending(command, DateTime.UtcNow);
         if (obligation.ExceptionStatus != ExceptionStatus.None) throw new TrackingConflictException("This obligation is cancelled or not applicable.");
         if (obligation.SendingStatus == SendingStatus.Sent) throw new TrackingConflictException("Sending is already complete. Use an audited amendment to correct it.");
         if (obligation.Type == ObligationType.External)
@@ -137,11 +144,13 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
 
     private static string RecipientDisplay(TrackingObligation row, IReadOnlyDictionary<Guid, string> divisions)
     {
-        if (row.Type != ObligationType.Internal) return row.Recipient;
-        var receivingDivisionId = row.ReceivingDivisionId;
-        if (!receivingDivisionId.HasValue && Guid.TryParse(row.Recipient, out var legacyDivisionId)) receivingDivisionId = legacyDivisionId;
-        return receivingDivisionId.HasValue ? divisions.GetValueOrDefault(receivingDivisionId.Value, row.Recipient) : row.Recipient;
+        return row.Type == ObligationType.Internal && ResolveReceivingDivisionId(row) is Guid divisionId
+            ? divisions.GetValueOrDefault(divisionId, row.Recipient)
+            : row.Recipient;
     }
+
+    private static Guid? ResolveReceivingDivisionId(TrackingObligation row) => row.ReceivingDivisionId ??
+        (row.Type == ObligationType.Internal && Guid.TryParse(row.Recipient, out var legacyDivisionId) ? legacyDivisionId : null);
 
     private async Task<Dictionary<Guid, (int Required, int Completed, IReadOnlyList<PendingComponentDto> Pending)>> LoadReadinessAsync(
         IEnumerable<TrackingObligation> obligations, CancellationToken ct)

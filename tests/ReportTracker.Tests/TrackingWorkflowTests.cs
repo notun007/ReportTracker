@@ -117,6 +117,37 @@ public sealed class TrackingWorkflowTests
         Assert.Equal(receiving.Name, detail!.Recipient);
     }
 
+    [Theory]
+    [InlineData("Division")]
+    [InlineData("LegacyGuid")]
+    [InlineData("LegacyText")]
+    public async Task Recording_a_component_uses_the_recipient_saved_on_the_task(string recipientSource)
+    {
+        var actor = Guid.NewGuid();
+        await using var provider = Provider(actor);
+        var db = provider.GetRequiredService<ReportTrackerDbContext>();
+        var component = Seed(db, actor);
+        var receiving = new Division { Code = "CBS", Name = "CBS Division" };
+        component.Type = ObligationType.Internal;
+        component.ReceivingDivisionId = recipientSource == "Division" ? receiving.Id : null;
+        component.Recipient = recipientSource switch
+        {
+            "Division" => "Old recipient name",
+            "LegacyGuid" => receiving.Id.ToString(),
+            _ => receiving.Name
+        };
+        db.Add(receiving);
+        await db.SaveChangesAsync();
+        await AccessControlSeed.PrepareAsync(db, true);
+        await db.SaveChangesAsync();
+        var service = provider.GetRequiredService<ITrackingService>();
+
+        Assert.Equal(receiving.Name, (await service.GetObligationAsync(component.Id, default))!.Recipient);
+        var command = Command(rowVersion: component.RowVersion) with { Recipient = "Other division" };
+        Assert.True(await service.RecordSendingAsync(component.Id, command, default));
+        Assert.Equal(receiving.Name, (await db.SendingEvents.SingleAsync()).Recipient);
+    }
+
     [Fact]
     public async Task Read_permission_can_view_records_without_sending_authority()
     {
@@ -153,8 +184,11 @@ public sealed class TrackingWorkflowTests
         var other = Seed(db, Guid.NewGuid());
         await db.SaveChangesAsync(); if (!await db.Permissions.AnyAsync(x => x.Code == AccessPermissions.ReportSubmit)) { await AccessControlSeed.PrepareAsync(db, true); await db.SaveChangesAsync(); }
         var service = provider.GetRequiredService<ITrackingService>();
-        Assert.True(await service.RecordSendingAsync(own.Id, Command(rowVersion: own.RowVersion), default));
-        Assert.Equal(actor, (await db.SendingEvents.SingleAsync()).ActingUserId);
+        var command = Command(rowVersion: own.RowVersion) with { Recipient = "External dispatch desk" };
+        Assert.True(await service.RecordSendingAsync(own.Id, command, default));
+        var sending = await db.SendingEvents.SingleAsync();
+        Assert.Equal(actor, sending.ActingUserId);
+        Assert.Equal("External dispatch desk", sending.Recipient);
         Assert.Equal(actor, (await db.AuditEvents.SingleAsync()).ActorUserId);
         Assert.Equal(SendingStatus.Sent, own.SendingStatus);
         Assert.Equal(SendingStatus.NotSent, other.SendingStatus);
