@@ -10,6 +10,8 @@ namespace ReportTracker.Infrastructure.Services;
 public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser currentUser)
 {
     public const string ComponentReceiverResponsibility = "ComponentReceiver";
+    public const string ReportCoordinatorResponsibility = "ReportController";
+    public const string FinalSubmissionResponsibility = "MainSender";
     public Guid UserId => currentUser.UserId;
 
     public async Task EnsureActiveAsync(CancellationToken ct)
@@ -57,13 +59,28 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
     public IQueryable<Guid> CoordinatedReportIds()
     {
         var grants = Grants(AccessPermissions.Coordinate);
-        return db.ReportDefinitions.Where(report => report.IsActive && grants.Any()).Select(report => report.Id);
+        var divisions = ActiveUserDivisions();
+        var assignments = CurrentAssignments(ReportCoordinatorResponsibility);
+        return db.ReportDefinitions.Where(report => report.IsActive && grants.Any() && divisions.Contains(report.OwnerDivisionId) &&
+            (!assignments.Any(a => a.ReportDefinitionId == report.Id && a.DivisionId == report.OwnerDivisionId) ||
+              assignments.Any(a => a.ReportDefinitionId == report.Id && a.DivisionId == report.OwnerDivisionId &&
+                  (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))).Select(report => report.Id);
     }
 
-    public async Task RequireReportReadAsync(string managementPermission, CancellationToken ct)
+    public async Task RequireReportReadAsync(Guid reportId, string managementPermission, CancellationToken ct)
     {
-        if (!await GrantsAny(managementPermission, AccessPermissions.Coordinate).AnyAsync(ct))
+        if (!await HasAsync(managementPermission, ct) && !await CoordinatedReportIds().ContainsAsync(reportId, ct))
             throw new UnauthorizedAccessException("You do not have permission to view this report.");
+    }
+
+    private IQueryable<Guid> ActiveUserDivisions() => db.Users.Where(x => x.Id == UserId && x.IsActive)
+        .Select(x => x.DivisionId);
+
+    private IQueryable<ResponsibilityAssignment> CurrentAssignments(string type)
+    {
+        var now = DateTime.UtcNow;
+        return db.ResponsibilityAssignments.Where(x => x.ResponsibilityType == type &&
+            x.EffectiveFromUtc <= now && (!x.EffectiveToUtc.HasValue || x.EffectiveToUtc > now));
     }
 
     public Task<bool> HasAsync(string permission, CancellationToken ct) => Grants(permission).AnyAsync(ct);
@@ -71,12 +88,18 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
     public IQueryable<TrackingObligation> AssignedObligations(bool includeContributors = true)
     {
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
+        var divisions = ActiveUserDivisions();
+        var finalSubmitters = FinalSubmissionAssignments.Current(db, DateTime.UtcNow);
         var direct = db.TrackingObligations.Where(x => active.Any() &&
-            (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId));
+            (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId ||
+                (x.Type == ObligationType.External && !x.PrimaryAssigneeId.HasValue && x.SendingStatus != SendingStatus.Sent &&
+                 divisions.Contains(x.AccountableDivisionId) && finalSubmitters.Any(a =>
+                     a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.AccountableDivisionId &&
+                     (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))));
         if (!includeContributors) return direct;
         var componentIds = ComponentContributorAccess.AssignedComponents(db, UserId).Select(x => x.Id);
         return db.TrackingObligations.Where(x => active.Any() &&
-            (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId || componentIds.Contains(x.Id)));
+            (direct.Select(a => a.Id).Contains(x.Id) || componentIds.Contains(x.Id)));
     }
 
     public IQueryable<ComponentDefinition> ManageableComponentTeams()
@@ -101,8 +124,12 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
         var incomingIds = AssignedReceivingObligations().Select(x => x.Id);
         var coordinatedReportIds = CoordinatedReportIds();
+        var finalSubmitters = FinalSubmissionAssignments.Current(db, DateTime.UtcNow);
         var assignedIds = AssignedObligations(includeContributors: !writing).Select(x => x.Id);
-        return db.TrackingObligations.Where(x => active.Any() && (
+        return db.TrackingObligations.Where(x => active.Any() &&
+            (!writing || x.Type != ObligationType.External || x.PrimaryAssigneeId.HasValue ||
+                (submitting.Any() && finalSubmitters.Any(a => a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId &&
+                    a.DivisionId == x.AccountableDivisionId && (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))) && (
             (assignedIds.Contains(x.Id) && (
                 (x.Type == ObligationType.External && submitting.Any()) ||
                 (x.Type != ObligationType.External && preparing.Any()))) ||
@@ -112,15 +139,14 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
 
     public IQueryable<TrackingObligation> AssignedReceivingObligations()
     {
-        var now = DateTime.UtcNow;
         var permissions = GrantsAny(AccessPermissions.Receive);
-        var divisions = db.Users.Where(x => x.Id == UserId && x.IsActive).Select(x => x.DivisionId);
-        var assignments = db.ResponsibilityAssignments.Where(x => x.ResponsibilityType == ComponentReceiverResponsibility &&
-            (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId) && divisions.Contains(x.DivisionId) &&
-            x.EffectiveFromUtc <= now && (!x.EffectiveToUtc.HasValue || x.EffectiveToUtc > now));
+        var divisions = ActiveUserDivisions();
+        var assignments = CurrentAssignments(ComponentReceiverResponsibility);
         return db.TrackingObligations.Where(x => x.Type == ObligationType.Internal && x.ReceivingDivisionId.HasValue &&
-            assignments.Any(a => a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.ReceivingDivisionId) &&
-            permissions.Any());
+            divisions.Contains(x.ReceivingDivisionId.Value) && permissions.Any() &&
+            (!assignments.Any(a => a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.ReceivingDivisionId) ||
+              assignments.Any(a => a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.ReceivingDivisionId &&
+                  (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId))));
     }
 
     public IQueryable<TrackingObligation> AuthorizedReceiptObligations()

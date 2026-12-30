@@ -198,20 +198,22 @@ public sealed class DivisionResponsibilityTests
         var report = await db.ReportDefinitions.SingleAsync(x => x.Code == "LATER");
         Assert.False(await db.ResponsibilityAssignments.AnyAsync(x => x.ReportDefinitionId == report.Id));
         var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
-        var pending = await generator.GenerateAsync(Today(), default);
-        Assert.Contains(pending.Warnings, x => x.Contains("LATER") && x.Contains("Responsibilities"));
-        Assert.False(await db.ReportCycles.AnyAsync(x => x.ReportDefinitionId == report.Id));
+        await generator.GenerateAsync(Today(), default);
+        var task = await db.TrackingObligations.SingleAsync(x => x.ReportCycle.ReportDefinitionId == report.Id);
+        Assert.Null(task.PrimaryAssigneeId);
+        var submitterRole = await db.Roles.SingleAsync(x => x.Code == "FINAL_SUBMITTER");
+        db.UserRoles.Add(new UserRole { UserId = f.Submitter.Id, RoleId = submitterRole.Id });
+        await db.SaveChangesAsync();
+        var submitterAccess = new TrackingAccess(db, new Actor(f.Submitter.Id));
+        Assert.False(await submitterAccess.AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
 
         var endpoint = new ReportResponsibilityAssignmentsController(db, new TrackingAccess(db, new Actor(f.Coordinator.Id)));
         var directory = Assert.IsType<ReportResponsibilityAssignments>(Assert.IsType<OkObjectResult>((await endpoint.Get(report.Id, default)).Result).Value);
         Assert.Null(directory.FinalSubmission.PrimaryAssigneeId);
         Assert.Equal(f.D.Id, directory.FinalSubmission.DivisionId);
-        await endpoint.Save(report.Id, new(new(f.Coordinator.Id, null), new(f.Coordinator.Id, null),
-            new(f.Submitter.Id, null), directory.RowVersion), default);
-        await generator.GenerateAsync(Today(), default);
-        var cycles = await db.ReportCycles.Include(x => x.Obligations).Where(x => x.ReportDefinitionId == report.Id).ToListAsync();
-        Assert.NotEmpty(cycles);
-        Assert.All(cycles, cycle => Assert.Equal(f.Submitter.Id, Assert.Single(cycle.Obligations).PrimaryAssigneeId));
+        await endpoint.Save(report.Id, new(null, null, new(f.Submitter.Id, null), directory.RowVersion), default);
+        Assert.True(await submitterAccess.AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
+        Assert.Null(task.PrimaryAssigneeId);
         var version = await db.DefinitionVersions.SingleAsync(x => x.ReportDefinitionId == report.Id);
         Assert.Equal(2, (await db.ScheduleRules.SingleAsync(x => x.DefinitionVersionId == version.Id)).OffsetDays);
     }
@@ -454,7 +456,7 @@ public sealed class DivisionResponsibilityTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Generator_skips_missing_or_wrong_division_assignments_instead_of_choosing_an_arbitrary_officer(bool mismatch)
+    public async Task Generator_leaves_final_tasks_unassigned_when_the_assignment_is_missing_or_for_another_division(bool mismatch)
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
@@ -462,7 +464,9 @@ public sealed class DivisionResponsibilityTests
         if (mismatch) assignment.DivisionId = f.C.Id; else db.Remove(assignment);
         await db.SaveChangesAsync();
         var result = await scope.ServiceProvider.GetRequiredService<ICycleGenerationService>().GenerateAsync(Today().AddDays(30), default);
-        Assert.Equal(0, result.CyclesCreated); Assert.Single(result.Warnings); Assert.Empty(await db.ReportCycles.ToListAsync());
+        Assert.True(result.CyclesCreated > 0);
+        Assert.All(await db.TrackingObligations.Where(x => x.Type == ObligationType.External).ToListAsync(),
+            task => Assert.Null(task.PrimaryAssigneeId));
     }
 
     [Fact]

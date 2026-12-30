@@ -206,6 +206,24 @@ public sealed class AccessManagementTests
         Assert.IsType<OkObjectResult>(await setup.CoordinatorProfile(f.Report.Id, default));
         Assert.IsType<OkObjectResult>((await setup.Cycles(f.Report.Id, default)).Result);
         await Assert.ThrowsAsync<UnauthorizedAccessException>(() => setup.CreateCycle(f.Report.Id, default!, default));
+
+        var outside = new Division { Code = "OUT", Name = "Outside division" };
+        var outsideReport = new ReportDefinition { Code = "OUT", Name = "Outside report", OwnerDivisionId = outside.Id, BbRecipient = "BB" };
+        var restricted = new ReportDefinition { Code = "NAMED", Name = "Named report", OwnerDivisionId = f.Division.Id, BbRecipient = "BB" };
+        var named = new AppUser { EmployeeId = "COORD2", DisplayName = "Named coordinator", Email = "coord2@example.test", DivisionId = f.Division.Id };
+        var assignment = new ResponsibilityAssignment { ReportDefinitionId = restricted.Id, DivisionId = f.Division.Id,
+            PrimaryAssigneeId = named.Id, ResponsibilityType = TrackingAccess.ReportCoordinatorResponsibility,
+            EffectiveFromUtc = DateTime.UtcNow.AddMinutes(-1) };
+        f.Db.AddRange(outside, outsideReport, restricted, named, assignment);
+        await f.Db.SaveChangesAsync();
+        Assert.Equal(f.Report.Id, Assert.Single(await access.CoordinatedReportIds().ToListAsync()));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => setup.Cycles(restricted.Id, default));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            new ComponentsController(f.Db, access).Get(outsideReport.Id, default));
+        assignment.AlternateAssigneeId = f.Member.Id;
+        await f.Db.SaveChangesAsync();
+        Assert.Contains(restricted.Id, await access.CoordinatedReportIds().ToListAsync());
+        Assert.DoesNotContain(outsideReport.Id, await access.CoordinatedReportIds().ToListAsync());
     }
 
     [Fact]

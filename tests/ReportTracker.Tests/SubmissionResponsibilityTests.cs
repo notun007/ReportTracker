@@ -36,7 +36,7 @@ public sealed class SubmissionResponsibilityTests
     [InlineData("other-report")]
     [InlineData("other-division")]
     [InlineData("inactive")]
-    public async Task Receiving_access_requires_current_assignment_matching_report_division_and_active_user(string scenario)
+    public async Task Receiving_falls_back_to_the_division_when_no_current_matching_assignment_exists(string scenario)
     {
         await using var db = Db(); var f = await Seed(db);
         var assignment = await db.ResponsibilityAssignments.SingleAsync();
@@ -49,8 +49,9 @@ public sealed class SubmissionResponsibilityTests
             case "inactive": f.Receiver.IsActive = false; break;
         }
         await db.SaveChangesAsync();
-        Assert.Empty(await Access(db, f.Receiver.Id).AuthorizedObligations().ToListAsync());
-        Assert.Empty(await Access(db, f.Receiver.Id).AuthorizedReceiptObligations().ToListAsync());
+        var allowed = scenario is "future" or "expired" or "other-report";
+        Assert.Equal(allowed, await Access(db, f.Receiver.Id).AssignedReceivingObligations().AnyAsync(x => x.Id == f.Task.Id));
+        Assert.Equal(allowed, await Access(db, f.Receiver.Id).AuthorizedReceiptObligations().AnyAsync(x => x.Id == f.Task.Id));
     }
 
     [Fact]
@@ -111,7 +112,7 @@ public sealed class SubmissionResponsibilityTests
     }
 
     [Fact]
-    public async Task Coordinator_assigns_named_receivers_and_can_revoke_access_without_removing_history()
+    public async Task Named_receivers_restrict_access_and_clearing_them_restores_division_access()
     {
         await using var db = Db(); var f = await Seed(db);
         var report = f.Task.ReportCycle.ReportDefinition;
@@ -129,7 +130,8 @@ public sealed class SubmissionResponsibilityTests
         Assert.IsType<CreatedResult>((await Controller(db, f.Stranger.Id).ConfirmReceipt(f.Task.Id, Receipt(), default)).Result);
         Assert.IsType<NoContentResult>(await controller.Set(report.Id,
             new(f.Receiver.DivisionId, [], Convert.ToBase64String(report.RowVersion)), default));
-        Assert.False(await Access(db, f.Stranger.Id).AuthorizedObligations().AnyAsync(x => x.Id == f.Task.Id));
+        Assert.True(await Access(db, f.Stranger.Id).AssignedReceivingObligations().AnyAsync(x => x.Id == f.Task.Id));
+        Assert.True(await Access(db, f.Receiver.Id).AssignedReceivingObligations().AnyAsync(x => x.Id == f.Task.Id));
         Assert.Single(await db.ReceiptConfirmations.ToListAsync());
         Assert.Equal(2, await db.AuditEvents.CountAsync(x => x.Action == "ReceivingOfficersAssigned"));
         Assert.Equal(2, await db.ResponsibilityAssignments.CountAsync(x => x.EffectiveToUtc.HasValue));

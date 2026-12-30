@@ -116,13 +116,11 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 throw new TrackingConflictException("Report configuration changed during generation. Refresh the preview and try again.");
             var version = report.Versions.Where(x => x.EffectiveFrom.Year <= year && (!x.EffectiveTo.HasValue || x.EffectiveTo.Value.Year >= year))
                 .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
-            var assignment = assignments.FirstOrDefault(x => x.ReportDefinitionId == report.Id);
+            var assignment = ResolveFinalAssignment(report, assignments, activeUsers);
             if (version is null || !activeDivisions.ContainsKey(report.OwnerDivisionId) || !report.SubmittingDivisionId.HasValue ||
-                !activeDivisions.ContainsKey(report.SubmittingDivisionId.Value) || assignment is null || assignment.DivisionId != report.SubmittingDivisionId ||
-                !activeUsers.Any(x => x.Id == assignment.PrimaryAssigneeId && x.DivisionId == report.SubmittingDivisionId) ||
-                (assignment.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == assignment.AlternateAssigneeId && x.DivisionId == report.SubmittingDivisionId)))
+                !activeDivisions.ContainsKey(report.SubmittingDivisionId.Value))
             {
-                warnings.Add($"{report.Code} / {item.PeriodKey}: check the report's responsible divisions and complete the final submitting assignee in Responsibilities before generating this cycle."); skipped++; continue;
+                warnings.Add($"{report.Code} / {item.PeriodKey}: check the report's coordinating and final submitting divisions."); skipped++; continue;
             }
             var components = await db.ComponentDefinitions.Where(x => x.DefinitionVersionId == version.Id).OrderBy(x => x.Name).ToListAsync(ct);
             if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
@@ -137,7 +135,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             var cycle = new ReportCycle { ReportDefinitionId = report.Id, DefinitionVersionId = version.Id, PeriodKey = item.PeriodKey,
                 PeriodLabel = item.PeriodLabel, PeriodStart = item.PeriodStart, PeriodEnd = item.PeriodEnd };
             var main = new TrackingObligation { ReportCycleId = cycle.Id, Type = ObligationType.External, Name = TrackingRules.FinalSubmissionName,
-                AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = assignment.PrimaryAssigneeId, AlternateAssigneeId = assignment.AlternateAssigneeId,
+                AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = assignment?.PrimaryAssigneeId, AlternateAssigneeId = assignment?.AlternateAssigneeId,
                 Recipient = report.SubmissionDestination(), OriginalDueAtUtc = dueUtc, EffectiveDueAtUtc = dueUtc,
                 ReceiptStatus = version.ReceiptConfirmationRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
                 EvidenceStatus = EvidenceStatus.Missing };
@@ -190,13 +188,9 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 .OrderByDescending(x => x.VersionNumber).FirstOrDefault();
             if (version is null || version.Frequency == Frequency.AdHoc) continue;
             var components = await db.ComponentDefinitions.Where(x => x.DefinitionVersionId == version.Id).OrderBy(x => x.Name).ThenBy(x => x.Id).ToListAsync(ct);
-            var mainAssignment = assignments.Where(x => x.ReportDefinitionId == report.Id).OrderByDescending(x => x.EffectiveFromUtc).FirstOrDefault();
-            if (!activeDivisions.ContainsKey(report.OwnerDivisionId) || !report.SubmittingDivisionId.HasValue || !activeDivisions.ContainsKey(report.SubmittingDivisionId.Value) ||
-                mainAssignment is null || mainAssignment.DivisionId != report.SubmittingDivisionId ||
-                !activeUsers.Any(x => x.Id == mainAssignment.PrimaryAssigneeId && x.DivisionId == report.SubmittingDivisionId) ||
-                (mainAssignment.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == mainAssignment.AlternateAssigneeId && x.DivisionId == report.SubmittingDivisionId)))
-            { warnings.Add($"{report.Code}: check the coordinating and final submitting divisions in the report definition, then assign an active final submitting assignee in Responsibilities."); continue; }
-            var mainOfficerId = mainAssignment.PrimaryAssigneeId;
+            var mainAssignment = ResolveFinalAssignment(report, assignments, activeUsers);
+            if (!activeDivisions.ContainsKey(report.OwnerDivisionId) || !report.SubmittingDivisionId.HasValue || !activeDivisions.ContainsKey(report.SubmittingDivisionId.Value))
+            { warnings.Add($"{report.Code}: check the coordinating and final submitting divisions in the report definition."); continue; }
             var destination = report.SubmissionDestination();
             if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
                 !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId) ||
@@ -216,7 +210,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 var cycle = new ReportCycle { ReportDefinitionId = report.Id, DefinitionVersionId = version.Id, PeriodKey = period.Key,
                     PeriodLabel = period.Label, PeriodStart = period.Start, PeriodEnd = period.End };
                 var main = new TrackingObligation { ReportCycleId = cycle.Id, Type = ObligationType.External, Name = TrackingRules.FinalSubmissionName,
-                    AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = mainOfficerId, AlternateAssigneeId = mainAssignment.AlternateAssigneeId,
+                    AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = mainAssignment?.PrimaryAssigneeId, AlternateAssigneeId = mainAssignment?.AlternateAssigneeId,
                     Recipient = destination, OriginalDueAtUtc = mainDueUtc, EffectiveDueAtUtc = mainDueUtc,
                     ReceiptStatus = version.ReceiptConfirmationRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
                     EvidenceStatus = EvidenceStatus.Missing };
@@ -266,6 +260,13 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
     {
         if (year is < 2000 or > 9998) throw new TrackingValidationException("Choose a year between 2000 and 9998.");
     }
+
+    private static ResponsibilityAssignment? ResolveFinalAssignment(ReportDefinition report,
+        IEnumerable<ResponsibilityAssignment> assignments, IReadOnlyCollection<AppUser> activeUsers) =>
+        assignments.Where(a => a.ReportDefinitionId == report.Id && a.DivisionId == report.SubmittingDivisionId &&
+            activeUsers.Any(u => u.Id == a.PrimaryAssigneeId && u.DivisionId == a.DivisionId) &&
+            (!a.AlternateAssigneeId.HasValue || activeUsers.Any(u => u.Id == a.AlternateAssigneeId && u.DivisionId == a.DivisionId)))
+            .OrderByDescending(a => a.EffectiveFromUtc).ThenBy(a => a.Id).FirstOrDefault();
 
     private static string RuleCode(Frequency frequency) => frequency switch
     {

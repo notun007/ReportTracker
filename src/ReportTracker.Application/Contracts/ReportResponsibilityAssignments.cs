@@ -9,6 +9,5 @@ public sealed record ReportResponsibilityAssignments(Guid ReportId, string Repor
     ResponsibilitySection Controller, ResponsibilitySection Receiver, ResponsibilitySection FinalSubmission,
     int ExistingReceiverCount);
 public sealed record SaveReportResponsibilityAssignmentsRequest(
-    [Required] AssigneePair Controller, [Required] AssigneePair Receiver,
-    [Required] AssigneePair FinalSubmission, [Required] string RowVersion);
+    AssigneePair? Controller, AssigneePair? Receiver, AssigneePair? FinalSubmission, [Required] string RowVersion);
 public sealed record UnassignReportResponsibilityRequest([Required] string RowVersion);

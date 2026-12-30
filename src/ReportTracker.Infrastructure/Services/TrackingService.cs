@@ -27,7 +27,9 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         // Fetch all authorized rows so client filters and totals describe the same collection.
         var rows = await query.Include(x => x.ReportCycle).ThenInclude(x => x.ReportDefinition)
             .Include(x => x.SendingEvents).OrderBy(x => x.EffectiveDueAtUtc).ThenBy(x => x.Id).ToListAsync(ct);
-        var owners = await db.Users.AsNoTracking().Where(x => rows.Select(r => r.PrimaryAssigneeId).Contains(x.Id))
+        var lateAssignments = await FinalSubmissionAssignments.LoadPendingAsync(db, rows, now, ct);
+        var ownerIds = rows.Select(r => r.PrimaryAssigneeId ?? FinalSubmissionAssignments.ForTask(r, lateAssignments)?.PrimaryAssigneeId).ToArray();
+        var owners = await db.Users.AsNoTracking().Where(x => ownerIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.DisplayName, ct);
         var writable = await access.AuthorizedObligations(true).Select(x => x.Id).ToHashSetAsync(ct);
         var assigned = await assignedIds.ToHashSetAsync(ct);
@@ -40,7 +42,8 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var readiness = await LoadReadinessAsync(rows, ct);
         var readyForSubmission = rows.Count(x => x.Type == ObligationType.External && x.SendingStatus != SendingStatus.Sent &&
             readiness.TryGetValue(x.Id, out var value) && value.Completed == value.Required);
-        var upcoming = rows.Select(x => ToDto(x, owners.GetValueOrDefault(x.PrimaryAssigneeId ?? Guid.Empty, "Unassigned"), writable.Contains(x.Id), now, assigned.Contains(x.Id),
+        var upcoming = rows.Select(x => ToDto(x, owners.GetValueOrDefault(x.PrimaryAssigneeId ??
+            FinalSubmissionAssignments.ForTask(x, lateAssignments)?.PrimaryAssigneeId ?? Guid.Empty, "Unassigned"), writable.Contains(x.Id), now, assigned.Contains(x.Id),
             readiness.GetValueOrDefault(x.Id), divisions, incoming.Contains(x.Id), coordinated.Contains(x.ReportCycle.ReportDefinitionId))).ToList();
         var performance = Enum.GetValues<SendingStatus>().Select(status => new StatusCountDto(Label(status), rows.Count(x => x.SendingStatus == status))).ToList();
         return new(myPending, dueToday, overdue, readyForSubmission, evidencePending, upcoming, performance);
@@ -52,7 +55,9 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var row = await access.AuthorizedObligations().AsNoTracking().Include(x => x.ReportCycle).ThenInclude(x => x.ReportDefinition)
             .Include(x => x.SendingEvents).FirstOrDefaultAsync(x => x.Id == id, ct);
         if (row is null) return null;
-        var owner = await db.Users.Where(x => x.Id == row.PrimaryAssigneeId).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
+        var lateAssignments = await FinalSubmissionAssignments.LoadPendingAsync(db, [row], DateTime.UtcNow, ct);
+        var ownerId = row.PrimaryAssigneeId ?? FinalSubmissionAssignments.ForTask(row, lateAssignments)?.PrimaryAssigneeId;
+        var owner = await db.Users.Where(x => x.Id == ownerId).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
         var divisionIds = new Guid?[] { row.AccountableDivisionId, ResolveReceivingDivisionId(row) }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         var readiness = await LoadReadinessAsync([row], ct);
@@ -64,7 +69,7 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
     public async Task<bool> RecordSendingAsync(Guid obligationId, RecordSendingCommand command, CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        var obligation = await access.AuthorizedObligations(true).FirstOrDefaultAsync(x => x.Id == obligationId, ct);
+        var obligation = await access.AuthorizedObligations(true).Include(x => x.ReportCycle).FirstOrDefaultAsync(x => x.Id == obligationId, ct);
         if (obligation is null) return false;
         if (obligation.Type == ObligationType.Internal)
         {
@@ -82,6 +87,15 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
                 .Where(x => x.ParentObligationId == obligation.Id && x.IsRequired && x.ExceptionStatus == ExceptionStatus.None).ToListAsync(ct);
             if (components.Any(x => !IsComplete(x)))
                 throw new TrackingConflictException("Final submission is blocked until all required components are received and their required evidence is verified. Refresh to see pending components.");
+            if (!obligation.PrimaryAssigneeId.HasValue)
+            {
+                var assignments = await FinalSubmissionAssignments.LoadPendingAsync(db, [obligation], DateTime.UtcNow, ct);
+                var submitters = FinalSubmissionAssignments.ForTask(obligation, assignments);
+                if (submitters is null || (submitters.PrimaryAssigneeId != access.UserId && submitters.AlternateAssigneeId != access.UserId))
+                    return false;
+                obligation.PrimaryAssigneeId = submitters.PrimaryAssigneeId;
+                obligation.AlternateAssigneeId = submitters.AlternateAssigneeId;
+            }
         }
         db.Entry(obligation).Property(x => x.RowVersion).OriginalValue = Convert.FromBase64String(command.RowVersion);
         var sending = new SendingEvent

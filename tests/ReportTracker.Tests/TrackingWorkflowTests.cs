@@ -198,6 +198,39 @@ public sealed class TrackingWorkflowTests
     }
 
     [Fact]
+    public async Task Unassigned_final_task_can_be_recorded_after_a_submitter_is_named()
+    {
+        var actor = Guid.NewGuid();
+        await using var provider = Provider(actor);
+        var db = provider.GetRequiredService<ReportTrackerDbContext>();
+        var task = Seed(db, actor);
+        task.PrimaryAssigneeId = null;
+        var role = new AppRole { Name = "Final report submitter" };
+        var permission = new Permission { Code = AccessPermissions.ReportSubmit, Name = "Submit report" };
+        db.AddRange(role, permission, new UserRole { UserId = actor, RoleId = role.Id },
+            new RolePermission { RoleId = role.Id, PermissionId = permission.Id });
+        await db.SaveChangesAsync();
+        var service = provider.GetRequiredService<ITrackingService>();
+        Assert.False(await service.RecordSendingAsync(task.Id, Command(rowVersion: task.RowVersion), default));
+
+        db.ResponsibilityAssignments.Add(new ResponsibilityAssignment
+        {
+            ReportDefinitionId = task.ReportCycle.ReportDefinitionId,
+            DivisionId = task.AccountableDivisionId,
+            PrimaryAssigneeId = actor,
+            ResponsibilityType = TrackingAccess.FinalSubmissionResponsibility,
+            EffectiveFromUtc = DateTime.UtcNow.AddMinutes(-1)
+        });
+        await db.SaveChangesAsync();
+        var row = Assert.Single((await service.GetDashboardAsync(default)).Upcoming);
+        Assert.Equal("Officer", row.Owner);
+        Assert.True(row.CanRecordSending);
+        Assert.True(await service.RecordSendingAsync(task.Id, Command(rowVersion: task.RowVersion), default));
+        Assert.Equal(actor, task.PrimaryAssigneeId);
+        Assert.Equal(SendingStatus.Sent, task.SendingStatus);
+    }
+
+    [Fact]
     public async Task Partial_sending_keeps_the_obligation_pending()
     {
         var actor = Guid.NewGuid();

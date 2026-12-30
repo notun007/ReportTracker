@@ -93,7 +93,7 @@ public sealed record CycleObligationItem(string Name, string Type, Guid Division
     string Recipient, DateTime DueAtUtc, bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null,
     IReadOnlyList<ComponentContributorItem>? Contributors = null);
 public sealed record CreateObligationRequest(
-    [Required, StringLength(250)] string Name, string Type, Guid DivisionId, Guid PrimaryAssigneeId,
+    [Required, StringLength(250)] string Name, string Type, Guid DivisionId, Guid? PrimaryAssigneeId,
     Guid? AlternateAssigneeId, [Required, StringLength(4000)] string Recipient, DateTime DueAtUtc,
     bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null);
 

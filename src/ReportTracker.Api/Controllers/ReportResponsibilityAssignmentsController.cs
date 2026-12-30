@@ -13,7 +13,7 @@ namespace ReportTracker.Api.Controllers;
 public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbContext db, TrackingAccess access) : ControllerBase
 {
     // Preserve the stored key used by existing coordinator assignments and audit history.
-    public const string ControllerResponsibility = "ReportController";
+    public const string ControllerResponsibility = TrackingAccess.ReportCoordinatorResponsibility;
     internal const string CoordinatorLabel = "Report Coordinator";
     private const string FinalSubmissionResponsibility = "MainSender";
 
@@ -72,8 +72,8 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
             x.ResponsibilityType == TrackingAccess.ComponentReceiverResponsibility && x.DivisionId == report.ReceivingDivisionId).ToList();
         foreach (var assignment in previous) assignment.EffectiveToUtc = now;
         Add(ControllerResponsibility, report.OwnerDivisionId, request.Controller);
-        Add(TrackingAccess.ComponentReceiverResponsibility, report.ReceivingDivisionId!.Value, request.Receiver);
-        Add(FinalSubmissionResponsibility, report.SubmittingDivisionId!.Value, request.FinalSubmission);
+        Add(TrackingAccess.ComponentReceiverResponsibility, report.ReceivingDivisionId, request.Receiver);
+        Add(FinalSubmissionResponsibility, report.SubmittingDivisionId, request.FinalSubmission);
         report.UpdatedAtUtc = now;
         db.AuditEvents.Add(new AuditEvent
         {
@@ -88,11 +88,15 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
         await db.SaveChangesAsync(ct);
         return NoContent();
 
-        void Add(string type, Guid division, AssigneePair pair) => db.ResponsibilityAssignments.Add(new ResponsibilityAssignment
+        void Add(string type, Guid? division, AssigneePair? pair)
         {
-            ReportDefinitionId = reportId, DivisionId = division, ResponsibilityType = type,
-            PrimaryAssigneeId = pair.PrimaryAssigneeId, AlternateAssigneeId = pair.AlternateAssigneeId, EffectiveFromUtc = now
-        });
+            if (division is not Guid divisionId || pair is null) return;
+            db.ResponsibilityAssignments.Add(new ResponsibilityAssignment
+            {
+                ReportDefinitionId = reportId, DivisionId = divisionId, ResponsibilityType = type,
+                PrimaryAssigneeId = pair.PrimaryAssigneeId, AlternateAssigneeId = pair.AlternateAssigneeId, EffectiveFromUtc = now
+            });
+        }
     }
 
     [HttpDelete("{role}")]
@@ -153,9 +157,10 @@ public sealed class ReportResponsibilityAssignmentsController(ReportTrackerDbCon
 
     private async Task ValidatePair(string name, Guid? divisionId, AssigneePair? pair, CancellationToken ct)
     {
+        if (pair is null) return;
         if (!divisionId.HasValue || !await db.Divisions.AnyAsync(x => x.Id == divisionId && x.IsActive, ct))
             throw new TrackingValidationException($"Configure an active division for {name} before assigning responsibilities.");
-        if (pair is null || pair.PrimaryAssigneeId == Guid.Empty)
+        if (pair.PrimaryAssigneeId == Guid.Empty)
             throw new TrackingValidationException($"Choose a primary assignee for {name}.");
         if (pair.AlternateAssigneeId == pair.PrimaryAssigneeId)
             throw new TrackingValidationException($"Choose a different alternate assignee for {name}, or select None.");

@@ -44,7 +44,8 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var canView = coordinatorOnly ? await access.HasAsync(AccessPermissions.Coordinate, ct) :
             await access.ConfigurationGrants().AnyAsync(ct);
         var canEdit = await access.HasAsync(AccessPermissions.Reports, ct);
-        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => canView && (!coordinatorOnly || x.IsActive))
+        var coordinated = access.CoordinatedReportIds();
+        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => canView && (!coordinatorOnly || coordinated.Contains(x.Id)))
             .OrderBy(x => x.Name).Select(x => new
             {
                 x.Id, x.Code, x.Name, x.ReportTypeId, ReportTypeName = x.ReportTypeId == 1 ? "RIT" : "None RIT", x.OwnerDivisionId, x.SubmittingDivisionId, x.ReceivingDivisionId, x.BbRecipient,
@@ -503,14 +504,20 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     {
         var report = await db.ReportDefinitions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
-        await access.RequireReportReadAsync(AccessPermissions.Cycles, ct);
+        await access.RequireReportReadAsync(reportId, AccessPermissions.Cycles, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
             .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var versionIds = cycles.Select(x => x.DefinitionVersionId).Distinct().ToArray();
         var ruleNames = await db.DefinitionVersions.AsNoTracking().Where(x => versionIds.Contains(x.Id) && x.CycleRuleName != null)
             .ToDictionaryAsync(x => x.Id, x => x.CycleRuleName!.Name, ct);
         var obligations = cycles.SelectMany(x => x.Obligations).ToList();
-        var officerIds = obligations.SelectMany(x => new[] { x.PrimaryAssigneeId, x.AlternateAssigneeId })
+        var assignments = await FinalSubmissionAssignments.LoadPendingAsync(db, obligations, DateTime.UtcNow, ct);
+        (Guid? Primary, Guid? Alternate) OfficersFor(TrackingObligation task)
+        {
+            var current = FinalSubmissionAssignments.ForTask(task, assignments);
+            return (task.PrimaryAssigneeId ?? current?.PrimaryAssigneeId, task.AlternateAssigneeId ?? current?.AlternateAssigneeId);
+        }
+        var officerIds = obligations.Select(OfficersFor).SelectMany(x => new[] { x.Primary, x.Alternate })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisionIds = obligations.SelectMany(x => new Guid?[] { x.AccountableDivisionId, x.ReceivingDivisionId })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
@@ -518,12 +525,15 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         return Ok(cycles.Select(cycle => new ReportingCycleItem(cycle.Id, cycle.PeriodKey, cycle.PeriodLabel, cycle.PeriodStart, cycle.PeriodEnd,
             cycle.Obligations.OrderBy(x => x.Type == ObligationType.External ? 0 : 1).ThenBy(x => x.Name).Select(x =>
-                new CycleObligationItem(TrackingRules.ObligationDisplayName(x.Type, x.Name), x.Type == ObligationType.External ? "BB" : x.Type.ToString(),
+            {
+                var assignees = OfficersFor(x);
+                return new CycleObligationItem(TrackingRules.ObligationDisplayName(x.Type, x.Name), x.Type == ObligationType.External ? "BB" : x.Type.ToString(),
                     x.AccountableDivisionId, divisions.GetValueOrDefault(x.AccountableDivisionId, "Unknown division"),
-                    x.PrimaryAssigneeId, officers.GetValueOrDefault(x.PrimaryAssigneeId ?? Guid.Empty),
-                    x.AlternateAssigneeId, officers.GetValueOrDefault(x.AlternateAssigneeId ?? Guid.Empty), DisplayRecipient(x, divisions),
+                    assignees.Primary, officers.GetValueOrDefault(assignees.Primary ?? Guid.Empty),
+                    assignees.Alternate, officers.GetValueOrDefault(assignees.Alternate ?? Guid.Empty), DisplayRecipient(x, divisions),
                     x.EffectiveDueAtUtc, x.ReceiptStatus != ReceiptStatus.NotRequired, x.EvidenceStatus != EvidenceStatus.NotRequired, x.ReceivingDivisionId,
-                    x.Type == ObligationType.Internal ? ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId) : null)).ToList(),
+                    x.Type == ObligationType.Internal ? ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId) : null);
+            }).ToList(),
             ruleNames.GetValueOrDefault(cycle.DefinitionVersionId, "Regular Rule"))).ToList());
     }
 
@@ -578,10 +588,15 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             throw new TrackingValidationException("The final submission must use the report's configured final submitting division. Update Report responsibilities first.");
         if (request.Obligations.Any(x => x.Type == "Internal" && x.DueAtUtc > mainRequest.DueAtUtc))
             throw new TrackingValidationException("Component deadlines cannot be later than the final report deadline.");
+        var finalAssignment = await FinalSubmissionAssignments.Current(db, DateTime.UtcNow).AsNoTracking()
+            .Where(x => x.ReportDefinitionId == reportId && x.DivisionId == mainRequest.DivisionId)
+            .OrderByDescending(x => x.EffectiveFromUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
 
         var obligations = new List<TrackingObligation>();
         foreach (var item in request.Obligations.OrderByDescending(x => x.Type == "BB"))
         {
+            var primaryAssigneeId = item.Type == "BB" ? finalAssignment?.PrimaryAssigneeId : item.PrimaryAssigneeId;
+            var alternateAssigneeId = item.Type == "BB" ? finalAssignment?.AlternateAssigneeId : item.AlternateAssigneeId;
             var receivingDivision = item.Type == "Internal" ? report.ReceivingDivisionId ?? item.ReceivingDivisionId : item.ReceivingDivisionId;
             if (item.Type == "Internal" && report.ReceivingDivisionId.HasValue && item.ReceivingDivisionId.HasValue && item.ReceivingDivisionId != report.ReceivingDivisionId)
                 throw new TrackingValidationException("Internal tasks must use the report's receiving division.");
@@ -593,11 +608,12 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             if (item.Type is not ("Internal" or "BB") || item.DueAtUtc.Kind != DateTimeKind.Utc || item.DueAtUtc < new DateTime(2000, 1, 1))
                 throw new TrackingValidationException("Each obligation needs a valid type and deadline in UTC.");
             if (!await db.Divisions.AnyAsync(x => x.Id == item.DivisionId && x.IsActive, ct) ||
-                !await db.Users.AnyAsync(x => x.Id == item.PrimaryAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct) ||
-                (item.AlternateAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == item.AlternateAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)))
+                (item.Type == "Internal" && !primaryAssigneeId.HasValue) ||
+                (primaryAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == primaryAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)) ||
+                (alternateAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == alternateAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)))
                 throw new TrackingValidationException("Primary and alternate assignees must be active members of the accountable division.");
             var obligation = new TrackingObligation { ReportCycleId = cycle.Id, Type = item.Type == "BB" ? ObligationType.External : ObligationType.Internal,
-                Name = item.Name.Trim(), AccountableDivisionId = item.DivisionId, PrimaryAssigneeId = item.PrimaryAssigneeId, AlternateAssigneeId = item.AlternateAssigneeId,
+                Name = item.Name.Trim(), AccountableDivisionId = item.DivisionId, PrimaryAssigneeId = primaryAssigneeId, AlternateAssigneeId = alternateAssigneeId,
                 Recipient = item.Type == "BB" && report.SubmissionRecipientId.HasValue ? report.SubmissionDestination() : item.Recipient.Trim(),
                 ReceivingDivisionId = receivingDivision, OriginalDueAtUtc = item.DueAtUtc, EffectiveDueAtUtc = item.DueAtUtc,
                 ReceiptStatus = item.ReceiptRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
