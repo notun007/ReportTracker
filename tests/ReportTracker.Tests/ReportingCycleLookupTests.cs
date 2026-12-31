@@ -44,6 +44,34 @@ public sealed class ReportingCycleLookupTests
     }
 
     [Fact]
+    public async Task Saved_cycles_display_the_rule_from_their_own_report_version()
+    {
+        await using var db = CreateDb();
+        var (actor, report, _, _, _) = await Seed(db);
+        var sundayRule = new CycleRuleName { Name = "Sunday Rule", NormalizedName = "SUNDAY RULE", Frequency = Frequency.Weekly,
+            Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = DayOfWeek.Sunday, DaysAfterStart = 6 };
+        var regularVersion = new DefinitionVersion { ReportDefinitionId = report.Id, VersionNumber = 1, Frequency = Frequency.Monthly,
+            EffectiveFrom = new(2026, 12, 1), EffectiveTo = new(2026, 12, 31) };
+        var customVersion = new DefinitionVersion { ReportDefinitionId = report.Id, VersionNumber = 2, Frequency = Frequency.Weekly,
+            EffectiveFrom = new(2027, 1, 3), CycleRuleNameId = sundayRule.Id };
+        var regular = Cycle(report, "2026-12", new(2026, 12, 1));
+        regular.DefinitionVersionId = regularVersion.Id;
+        var custom = Cycle(report, "SW-2027-01-03", new(2027, 1, 3));
+        custom.PeriodEnd = new(2027, 1, 9);
+        custom.DefinitionVersionId = customVersion.Id;
+        db.AddRange(sundayRule, regularVersion, customVersion, regular, custom);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var response = await Controller(db, actor).Cycles(report.Id, default);
+
+        var rows = Assert.IsType<List<ReportingCycleItem>>(Assert.IsType<OkObjectResult>(response.Result).Value);
+        Assert.Collection(rows,
+            row => { Assert.Equal(custom.Id, row.Id); Assert.Equal("Sunday Rule", row.CycleRuleName); },
+            row => { Assert.Equal(regular.Id, row.Id); Assert.Equal("Regular Rule", row.CycleRuleName); });
+    }
+
+    [Fact]
     public async Task Cycle_permission_can_read_other_reports()
     {
         await using var db = CreateDb();

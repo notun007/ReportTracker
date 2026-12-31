@@ -95,6 +95,38 @@ public sealed class WeeklyCycleTests
 
     private sealed record Actor(Guid UserId) : ICurrentUser;
 
+    [Fact]
+    public async Task Year_end_sunday_rule_first_offers_periods_in_the_following_year()
+    {
+        await using var provider = CreateGeneratorServices();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
+        var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
+        var division = new Division { Code = "D", Name = "Division" };
+        var report = new ReportDefinition { Code = "YEAR-END", Name = "Year-end report", BbRecipient = "Recipient",
+            OwnerDivisionId = division.Id, SubmittingDivisionId = division.Id };
+        var rule = new CycleRuleName { Frequency = Frequency.Weekly, Name = "Sunday Rule", NormalizedName = "SUNDAY RULE",
+            Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = DayOfWeek.Sunday, DaysAfterStart = 6 };
+        report.Versions.Add(new DefinitionVersion { Frequency = Frequency.Weekly, EffectiveFrom = new(2026, 12, 30),
+            VersionNumber = 1, CycleRuleNameId = rule.Id, DueTime = new(17, 0) });
+        db.AddRange(division, report, rule);
+        await db.SaveChangesAsync();
+        var firstStart = new DateOnly(2027, 1, 3);
+
+        var empty = await generator.PreviewYearAsync(2026, report.Id, default);
+        Assert.Equal(0, empty.TotalCycles);
+        Assert.Equal(0, empty.ExistingCycles);
+        Assert.Equal(firstStart, empty.Schedule?.FirstPeriodStart);
+
+        var upcoming = await generator.PreviewYearAsync(2027, report.Id, default);
+        Assert.Equal(firstStart, upcoming.Items[0].PeriodStart);
+        Assert.Equal(new DateOnly(2027, 1, 9), upcoming.Items[0].PeriodEnd);
+        Assert.Equal("New", upcoming.Items[0].Status);
+        var result = await generator.GenerateYearAsync(2027, report.Id, [upcoming.Items[0].PeriodKey], default);
+        Assert.Equal(1, result.CyclesCreated);
+        Assert.Equal(firstStart, (await db.ReportCycles.SingleAsync()).PeriodStart);
+    }
+
     [Theory]
     [InlineData(DayOfWeek.Sunday, 6, 8, 2027, 1, 2, "SW-2026-11-08")]
     [InlineData(DayOfWeek.Friday, 6, 6, 2026, 12, 31, "WW-2026-11-06")]
@@ -102,16 +134,7 @@ public sealed class WeeklyCycleTests
     public async Task Yearly_generation_starts_on_first_eligible_weekday_and_is_idempotent(
         DayOfWeek weekday, int daysAfterStart, int firstDay, int endYear, int endMonth, int endDay, string firstKey)
     {
-        var services = new ServiceCollection();
-        services.AddInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["ConnectionStrings:Oracle"] = "User Id=unused;Password=unused;Data Source=unused",
-            ["Automation:Enabled"] = "false"
-        }).Build());
-        services.RemoveAll<DbContextOptions<ReportTrackerDbContext>>();
-        services.AddSingleton(new DbContextOptionsBuilder<ReportTrackerDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        await using var provider = services.BuildServiceProvider();
+        await using var provider = CreateGeneratorServices();
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
         var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
@@ -145,5 +168,19 @@ public sealed class WeeklyCycleTests
         Assert.Equal(preview.Items.Count, (await generator.GenerateYearAsync(2026, report.Id, null, default)).CyclesCreated);
         Assert.Equal(0, (await generator.GenerateYearAsync(2026, report.Id, null, default)).CyclesCreated);
         Assert.Equal(preview.Items.Count, await db.ReportCycles.CountAsync());
+    }
+
+    private static ServiceProvider CreateGeneratorServices()
+    {
+        var services = new ServiceCollection();
+        services.AddInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Oracle"] = "User Id=unused;Password=unused;Data Source=unused",
+            ["Automation:Enabled"] = "false"
+        }).Build());
+        services.RemoveAll<DbContextOptions<ReportTrackerDbContext>>();
+        services.AddSingleton(new DbContextOptionsBuilder<ReportTrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        return services.BuildServiceProvider();
     }
 }

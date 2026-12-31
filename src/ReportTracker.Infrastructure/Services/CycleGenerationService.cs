@@ -46,10 +46,15 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 continue;
             }
             var supportsYearlyGeneration = version.Frequency is not (Frequency.AdHoc or Frequency.Daily);
+            var schedule = supportsYearlyGeneration ? version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom) : null;
             if (reportId.HasValue)
+            {
+                DateOnly? firstPeriodStart = schedule is not null && schedule.FirstStart <= LastStart(version, DateOnly.MaxValue)
+                    ? schedule.FirstStart : null;
                 previewSchedule = new(version.Frequency.ToString(), supportsYearlyGeneration
                     ? version.CycleRuleName?.Name ?? "Regular Rule"
-                    : null);
+                    : null, firstPeriodStart);
+            }
             if (!supportsYearlyGeneration)
             {
                 items.Add(new(report.Id, report.Code, report.Name, version.Frequency.ToString(), $"{year}", $"{year}", new(year, 1, 1), new(year, 12, 31),
@@ -58,7 +63,6 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             }
             var ruleCode = RuleCode(version.Frequency);
             var preset = presets.FirstOrDefault(x => x.RuleCode == ruleCode);
-            var schedule = version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom);
             var periods = schedule is null ? PeriodsForYear(version.Frequency, year, preset)
                 : schedule.Periods(new(year, 1, 1), LastStart(version, new(year, 12, 31)));
             foreach (var period in periods)

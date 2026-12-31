@@ -508,8 +508,11 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
             .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var versionIds = cycles.Select(x => x.DefinitionVersionId).Distinct().ToArray();
-        var ruleNames = await db.DefinitionVersions.AsNoTracking().Where(x => versionIds.Contains(x.Id) && x.CycleRuleName != null)
-            .ToDictionaryAsync(x => x.Id, x => x.CycleRuleName!.Name, ct);
+        var ruleNames = await (from version in db.DefinitionVersions.AsNoTracking()
+                               join rule in db.CycleRuleNames.AsNoTracking() on version.CycleRuleNameId equals (Guid?)rule.Id
+                               where versionIds.Contains(version.Id)
+                               select new { version.Id, rule.Name })
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         var obligations = cycles.SelectMany(x => x.Obligations).ToList();
         var assignments = await FinalSubmissionAssignments.LoadPendingAsync(db, obligations, DateTime.UtcNow, ct);
         (Guid? Primary, Guid? Alternate) OfficersFor(TrackingObligation task)

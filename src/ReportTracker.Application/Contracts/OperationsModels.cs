@@ -56,7 +56,7 @@ public sealed record YearlyCyclePlanItem(Guid ReportId, string ReportCode, strin
     string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd, string Status, string? Reason = null,
     DateOnly? FinalDeadline = null, DateOnly? DefaultComponentDeadline = null,
     IReadOnlyList<ComponentDeadlinePlanItem>? ComponentDeadlines = null);
-public sealed record YearlyCyclePreviewSchedule(string Frequency, string? CycleRuleName);
+public sealed record YearlyCyclePreviewSchedule(string Frequency, string? CycleRuleName, DateOnly? FirstPeriodStart = null);
 public sealed record YearlyCyclePreview(int Year, int ReportsEvaluated, int TotalCycles, int NewCycles, int ExistingCycles,
     int SkippedCycles, IReadOnlyList<YearlyCyclePlanItem> Items, YearlyCyclePreviewSchedule? Schedule = null);
 public sealed record GenerateYearlyCyclesRequest(Guid? ReportId, IReadOnlyList<string>? PeriodKeys = null);
