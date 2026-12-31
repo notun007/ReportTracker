@@ -65,6 +65,27 @@ public sealed class ComponentContributorAccessTests
     }
 
     [Fact]
+    public async Task First_dispatch_freezes_the_sender_and_historical_team_after_a_lead_change()
+    {
+        await using var f = await Fixture.Create();
+        var component = new ComponentDefinition { Name = f.A.Name, ProviderDivisionId = f.Rahim.DivisionId,
+            ReceivingDivisionId = f.Rahim.DivisionId, PrimaryAssigneeId = f.Rahim.Id };
+        f.A.ComponentDefinition = component;
+        f.A.ComponentDefinitionId = component.Id;
+        f.Db.ComponentDefinitions.Add(component);
+        await f.Db.SaveChangesAsync();
+        f.Actor.UserId = f.Rahim.Id;
+        Assert.True(await f.Service.RecordSendingAsync(f.A.Id, Sending(f.A), default));
+        component.PrimaryAssigneeId = f.Karim.Id;
+        await f.Db.SaveChangesAsync();
+        Assert.Equal(f.Rahim.Id, f.A.PrimaryAssigneeId);
+        Assert.Equal(f.Rahim.Id, (await f.Db.SendingEvents.SingleAsync(x => x.TrackingObligationId == f.A.Id)).ActingUserId);
+        Assert.Single((await f.Service.GetHistoryAsync(f.A.Id, default))!);
+        f.Actor.UserId = f.Karim.Id;
+        Assert.Null(await f.Service.GetObligationAsync(f.A.Id, default));
+    }
+
+    [Fact]
     public async Task History_receipts_and_evidence_downloads_follow_component_visibility()
     {
         await using var f = await Fixture.Create();
@@ -177,6 +198,7 @@ public sealed class ComponentContributorAccessTests
         var sql = readable.Include(x => x.ReportCycle).ThenInclude(x => x.ReportDefinition)
             .Include(x => x.SendingEvents).Where(x => x.Id == Guid.NewGuid()).ToQueryString();
         Assert.Contains("JSON_EXISTS(TO_CLOB", sql);
+        Assert.Contains("rt_component_definitions", sql);
         Assert.Contains("PASSING CAST(:", sql);
         Assert.Contains("FALSE ON ERROR", sql);
         var ids = readable.Select(x => x.Id);

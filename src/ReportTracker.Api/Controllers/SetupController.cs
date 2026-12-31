@@ -506,7 +506,8 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (report is null) return NotFound();
         await access.RequireReportReadAsync(reportId, AccessPermissions.Cycles, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
-            .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
+            .Include(x => x.Obligations).ThenInclude(x => x.ComponentDefinition)
+            .OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var versionIds = cycles.Select(x => x.DefinitionVersionId).Distinct().ToArray();
         var ruleNames = await (from version in db.DefinitionVersions.AsNoTracking()
                                join rule in db.CycleRuleNames.AsNoTracking() on version.CycleRuleNameId equals (Guid?)rule.Id
@@ -517,9 +518,14 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         var assignments = await FinalSubmissionAssignments.LoadPendingAsync(db, obligations, DateTime.UtcNow, ct);
         (Guid? Primary, Guid? Alternate) OfficersFor(TrackingObligation task)
         {
+            if (task.Type == ObligationType.Internal && task.SendingStatus == SendingStatus.NotSent && task.ComponentDefinitionId.HasValue)
+                return (CurrentTeamFor(task)?.PrimaryAssigneeId, CurrentTeamFor(task)?.AlternateAssigneeId);
             var current = FinalSubmissionAssignments.ForTask(task, assignments);
             return (task.PrimaryAssigneeId ?? current?.PrimaryAssigneeId, task.AlternateAssigneeId ?? current?.AlternateAssigneeId);
         }
+        static ComponentDefinition? CurrentTeamFor(TrackingObligation task) =>
+            task.Type == ObligationType.Internal && task.SendingStatus == SendingStatus.NotSent &&
+            task.ComponentDefinition?.ProviderDivisionId == task.AccountableDivisionId ? task.ComponentDefinition : null;
         var officerIds = obligations.Select(OfficersFor).SelectMany(x => new[] { x.Primary, x.Alternate })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisionIds = obligations.SelectMany(x => new Guid?[] { x.AccountableDivisionId, x.ReceivingDivisionId })
@@ -535,36 +541,87 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                     assignees.Primary, officers.GetValueOrDefault(assignees.Primary ?? Guid.Empty),
                     assignees.Alternate, officers.GetValueOrDefault(assignees.Alternate ?? Guid.Empty), DisplayRecipient(x, divisions),
                     x.EffectiveDueAtUtc, x.ReceiptStatus != ReceiptStatus.NotRequired, x.EvidenceStatus != EvidenceStatus.NotRequired, x.ReceivingDivisionId,
-                    x.Type == ObligationType.Internal ? ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId) : null);
+                    x.Type != ObligationType.Internal ? null : x.SendingStatus == SendingStatus.NotSent && x.ComponentDefinitionId.HasValue
+                        ? ComponentValidation.Contributors(CurrentTeamFor(x)?.ContributorsJson, assignees.Primary, assignees.Alternate)
+                        : ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId));
             }).ToList(),
             ruleNames.GetValueOrDefault(cycle.DefinitionVersionId, "Regular Rule"))).ToList());
+    }
+
+    [HttpGet("reports/{reportId:guid}/manual-cycle-periods")]
+    public async Task<ActionResult<ManualCyclePeriods>> GetManualCyclePeriods(Guid reportId, [FromQuery] int? year, CancellationToken ct)
+    {
+        await access.RequireAsync(AccessPermissions.Cycles, ct);
+        if (year is < 2000 or > 9998) throw new TrackingValidationException("Choose a year between 2000 and 9998.");
+        var reportExists = await db.ReportDefinitions.AsNoTracking().AnyAsync(x => x.Id == reportId && x.IsActive, ct);
+        if (!reportExists) return NotFound();
+        var versions = await db.DefinitionVersions.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
+            .Include(x => x.CycleRuleName).ToListAsync(ct);
+        var presets = await db.SchedulePresets.AsNoTracking().OrderByDescending(x => x.Version).ToListAsync(ct);
+        var existing = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
+            .Select(x => new { x.PeriodKey, x.PeriodStart, x.PeriodEnd }).ToListAsync(ct);
+        var last = existing.OrderByDescending(x => x.PeriodStart).FirstOrDefault();
+        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TrackingRules.Dhaka));
+        var from = last is null ? today : last.PeriodEnd < DateOnly.MaxValue ? last.PeriodEnd.AddDays(1) : DateOnly.MaxValue;
+        var years = year.HasValue ? new[] { year.Value } : new[] { from.Year - 1, from.Year, from.Year + 1 }
+            .Concat(versions.Where(x => x.EffectiveFrom >= from).SelectMany(x => new[] { x.EffectiveFrom.Year, x.EffectiveFrom.Year + 1 }))
+            .Where(x => x is >= 2000 and <= 9998).Distinct().Order().ToArray();
+        var eligible = years.SelectMany(candidateYear => versions.SelectMany(version =>
+            ReportCycleSchedule.ForYear(version, candidateYear, presets)
+                .Where(period => ReportCycleSchedule.VersionAt(versions, period.Start)?.Id == version.Id)
+                .Where(period => !existing.Any(x => x.PeriodKey.Equals(period.Key, StringComparison.OrdinalIgnoreCase) ||
+                    x.PeriodStart <= period.End && x.PeriodEnd >= period.Start))
+                .Select(period => (Version: version, Period: period))))
+            .OrderBy(x => x.Period.Start).ToList();
+        var next = eligible.FirstOrDefault(x => last is null ? x.Period.End >= from : x.Period.Start >= from);
+        var selectedYear = year ?? (next.Version is null ? Math.Min(from.Year, 9998) : next.Period.Start.Year);
+        var inYear = eligible.Where(x => x.Period.Start.Year == selectedYear).ToList();
+        if (inYear.Count == 0) return Ok(new ManualCyclePeriods(selectedYear, null, []));
+        var versionIds = inYear.Select(x => x.Version.Id).Distinct().ToArray();
+        var schedules = await db.ScheduleRules.AsNoTracking().Where(x => versionIds.Contains(x.DefinitionVersionId))
+            .OrderByDescending(x => x.CreatedAtUtc).ToListAsync(ct);
+        var components = await db.ComponentDefinitions.AsNoTracking().Where(x => versionIds.Contains(x.DefinitionVersionId))
+            .OrderBy(x => x.Name).ToListAsync(ct);
+        var deadlines = schedules.ToLookup(x => x.DefinitionVersionId);
+        var teams = components.ToLookup(x => x.DefinitionVersionId);
+        var selectedKey = next.Version is not null && next.Period.Start.Year == selectedYear
+            ? next.Period.Key : year.HasValue ? inYear.FirstOrDefault().Period.Key : null;
+        return Ok(new ManualCyclePeriods(selectedYear,
+            selectedKey,
+            inYear.Select(x => new ManualCyclePeriod(x.Period.Key, x.Period.Label, x.Period.Start, x.Period.End,
+                x.Version.Frequency.ToString(), x.Version.CycleRuleName?.Name ?? "Regular Rule",
+                ReportCycleSchedule.FinalDueUtc(x.Version, x.Period.End, deadlines[x.Version.Id].FirstOrDefault()),
+                x.Version.ReceiptConfirmationRequired,
+                teams[x.Version.Id].Select(c => new ManualCycleComponent(c.Name,
+                    ComponentValidation.DeadlineLeadDays(c, x.Version.ComponentDeadlineOffsetDays))).ToArray())).ToArray()));
     }
 
     [HttpPost("reports/{reportId:guid}/cycles")]
     public async Task<IActionResult> CreateCycle(Guid reportId, CreateCycleRequest request, CancellationToken ct)
     {
-        var report = await db.ReportDefinitions.Include(x => x.Versions).Include(x => x.SubmissionRecipient)
+        var report = await db.ReportDefinitions.Include(x => x.Versions).ThenInclude(x => x.CycleRuleName).Include(x => x.SubmissionRecipient)
             .Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
             .FirstOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
         if (report is null) return NotFound();
         await access.RequireAsync(AccessPermissions.Cycles, ct);
         if (request.PeriodStart == default || request.PeriodEnd < request.PeriodStart) throw new TrackingValidationException("Enter a valid reporting period.");
-        var version = report.Versions.OrderByDescending(x => x.VersionNumber).First();
-        var rule = await ResolveCycleRule(version.CycleRuleNameId, version.Frequency, ct);
-        var weeklySchedule = rule?.WeeklySchedule(version.EffectiveFrom);
+        var activeVersion = ReportCycleSchedule.VersionAt(report.Versions, request.PeriodStart);
+        var version = activeVersion ?? report.Versions.OrderByDescending(x => x.VersionNumber).FirstOrDefault()
+            ?? throw new TrackingValidationException("Configure the report before creating a cycle.");
+        var isScheduled = ReportCycleSchedule.UsesScheduledPeriods(version.Frequency);
         var reportingYear = request.ReportingYear ?? request.PeriodStart.Year;
         if (reportingYear is < 2000 or > 9998 || request.PeriodStart.Year != reportingYear ||
-            (weeklySchedule is null && request.PeriodEnd.Year != reportingYear))
+            (!isScheduled && request.PeriodEnd.Year != reportingYear))
             throw new TrackingValidationException("Choose dates within the selected reporting year.");
         var periodKey = request.PeriodKey.Trim();
         var periodLabel = request.PeriodLabel.Trim();
-        if (weeklySchedule is not null)
+        if (isScheduled)
         {
-            if (!weeklySchedule.IsStart(request.PeriodStart) || (version.EffectiveTo is DateOnly last && request.PeriodStart > last))
-                throw new TrackingValidationException("Choose a start date in the report's weekly cycle sequence.");
-            var period = weeklySchedule.Period(request.PeriodStart);
-            if (request.PeriodEnd != period.End)
-                throw new TrackingValidationException("The end date must match the weekly rule's days after start.");
+            var presets = await db.SchedulePresets.AsNoTracking().OrderByDescending(x => x.Version).ToListAsync(ct);
+            var period = ReportCycleSchedule.ForYear(version, reportingYear, presets)
+                .FirstOrDefault(x => x.Start == request.PeriodStart && x.End == request.PeriodEnd);
+            if (activeVersion is null || period.Key is null)
+                throw new TrackingValidationException("Choose an eligible reporting period for the report's saved cycle rule.");
             periodKey = period.Key;
             periodLabel = period.Label;
         }
@@ -595,8 +652,40 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             .Where(x => x.ReportDefinitionId == reportId && x.DivisionId == mainRequest.DivisionId)
             .OrderByDescending(x => x.EffectiveFromUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
 
+        var definitions = await db.ComponentDefinitions.AsNoTracking().Where(x => x.DefinitionVersionId == version.Id)
+            .OrderBy(x => x.Name).ToListAsync(ct);
+        var usedComponents = new HashSet<Guid>();
+        var items = new List<CreateObligationRequest>();
+        foreach (var task in request.Obligations)
+        {
+            if (task.Type != "Internal")
+            {
+                if (task.ComponentDefinitionId.HasValue) throw new TrackingValidationException("Only component tasks can reference a component.");
+                items.Add(task);
+                continue;
+            }
+            var matches = definitions.Where(x => task.ComponentDefinitionId is Guid id ? x.Id == id :
+                x.ProviderDivisionId == task.DivisionId && x.Name.Equals(task.Name.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (matches.Length > 1 || (task.ComponentDefinitionId.HasValue && matches.Length == 0))
+                throw new TrackingValidationException("Choose a component from this report's definition.");
+            var component = matches.SingleOrDefault();
+            if (component is not null && (!usedComponents.Add(component.Id) || component.ProviderDivisionId != task.DivisionId))
+                throw new TrackingValidationException("Use each component once with its configured preparing division.");
+            items.Add(task with { ComponentDefinitionId = component?.Id });
+        }
+        var divisionNames = await db.Divisions.AsNoTracking().Where(x => x.IsActive)
+            .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        foreach (var component in definitions.Where(x => !usedComponents.Contains(x.Id)))
+        {
+            var receiving = report.ReceivingDivisionId ?? component.ReceivingDivisionId;
+            if (!divisionNames.TryGetValue(receiving, out var recipient))
+                throw new TrackingValidationException("Choose an active receiving division for each component.");
+            var due = mainRequest.DueAtUtc.AddDays(-ComponentValidation.DeadlineLeadDays(component, version.ComponentDeadlineOffsetDays));
+            items.Add(new(component.Name, "Internal", component.ProviderDivisionId, null, null, recipient, due, false, false, receiving, component.Id));
+        }
+
         var obligations = new List<TrackingObligation>();
-        foreach (var item in request.Obligations.OrderByDescending(x => x.Type == "BB"))
+        foreach (var item in items.OrderByDescending(x => x.Type == "BB"))
         {
             var primaryAssigneeId = item.Type == "BB" ? finalAssignment?.PrimaryAssigneeId : item.PrimaryAssigneeId;
             var alternateAssigneeId = item.Type == "BB" ? finalAssignment?.AlternateAssigneeId : item.AlternateAssigneeId;
@@ -615,7 +704,9 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 (alternateAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == alternateAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)))
                 throw new TrackingValidationException("Primary and alternate assignees must be active members of the accountable division.");
             var obligation = new TrackingObligation { ReportCycleId = cycle.Id, Type = item.Type == "BB" ? ObligationType.External : ObligationType.Internal,
-                Name = item.Name.Trim(), AccountableDivisionId = item.DivisionId, PrimaryAssigneeId = primaryAssigneeId, AlternateAssigneeId = alternateAssigneeId,
+                ComponentDefinitionId = item.ComponentDefinitionId, Name = item.Name.Trim(), AccountableDivisionId = item.DivisionId,
+                PrimaryAssigneeId = item.ComponentDefinitionId.HasValue ? null : primaryAssigneeId,
+                AlternateAssigneeId = item.ComponentDefinitionId.HasValue ? null : alternateAssigneeId,
                 Recipient = item.Type == "BB" && report.SubmissionRecipientId.HasValue ? report.SubmissionDestination() : item.Recipient.Trim(),
                 ReceivingDivisionId = receivingDivision, OriginalDueAtUtc = item.DueAtUtc, EffectiveDueAtUtc = item.DueAtUtc,
                 ReceiptStatus = item.ReceiptRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,

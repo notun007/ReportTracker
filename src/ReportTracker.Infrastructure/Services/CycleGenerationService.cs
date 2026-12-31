@@ -9,11 +9,130 @@ using ReportTracker.Application.Contracts;
 using ReportTracker.Domain.Entities;
 using ReportTracker.Domain.Enums;
 using ReportTracker.Infrastructure.Persistence;
+using static ReportTracker.Infrastructure.Services.ReportCycleSchedule;
 
 namespace ReportTracker.Infrastructure.Services;
 
 internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycleGenerationService
 {
+    public async Task<GenerateCycleResult> GenerateOneAsync(Guid reportId, CancellationToken ct)
+    {
+        var latest = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
+            .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).FirstOrDefaultAsync(ct);
+        var report = await LoadReportAsync(reportId, ct)
+            ?? throw new TrackingValidationException("Choose an active report.");
+        if (latest is not null && !latest.Obligations.Any(x => x.Type == ObligationType.External && x.SendingStatus == SendingStatus.Sent))
+            return new(latest.Id, latest.PeriodLabel, false);
+
+        var result = await PrepareCycleAsync(report, latest, ct)
+            ?? throw new TrackingValidationException("No eligible period can be generated from the report's saved rule. Use manual creation for ad-hoc periods.");
+        if (result.Created) await db.SaveChangesAsync(ct);
+        return result;
+    }
+
+    internal async Task PrepareNextAfterSubmissionAsync(ReportCycle previous, CancellationToken ct)
+    {
+        var report = await LoadReportAsync(previous.ReportDefinitionId, ct);
+        if (report is null) return;
+        try
+        {
+            await PrepareCycleAsync(report, previous, ct);
+        }
+        catch (TrackingValidationException exception)
+        {
+            db.AuditEvents.Add(new AuditEvent { EntityType = nameof(ReportCycle), EntityId = previous.Id,
+                Action = "NextCycleGenerationSkipped", DataJson = JsonSerializer.Serialize(new { exception.Message }) });
+        }
+    }
+
+    private Task<ReportDefinition?> LoadReportAsync(Guid reportId, CancellationToken ct) =>
+        db.ReportDefinitions.Include(x => x.Versions).ThenInclude(x => x.CycleRuleName)
+            .Include(x => x.SubmissionRecipient).Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
+            .AsSplitQuery().SingleOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
+
+    private async Task<GenerateCycleResult?> PrepareCycleAsync(ReportDefinition report, ReportCycle? previous, CancellationToken ct)
+    {
+        if (previous?.PeriodEnd.Year >= 9999) return null;
+        var from = previous is null ? DhakaDate(DateTime.UtcNow) : previous.PeriodEnd.AddDays(1);
+        var presets = await db.SchedulePresets.AsNoTracking().OrderByDescending(x => x.Version).ToListAsync(ct);
+        var candidates = new List<(DefinitionVersion Version, (string Key, string Label, DateOnly Start, DateOnly End) Period)>();
+        foreach (var version in report.Versions.Where(x => x.Frequency != Frequency.AdHoc && Enum.IsDefined(x.Frequency) &&
+            (x.EffectiveTo == null || x.EffectiveTo >= from)))
+        {
+            var anchor = from > version.EffectiveFrom ? from : version.EffectiveFrom;
+            if (anchor.Year > 9998) continue;
+            var through = LastStart(version, new DateOnly(Math.Min(anchor.Year + 1, 9998), 12, 31));
+            if (through < anchor) continue;
+            var yearStart = previous is null && version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom) is not null
+                ? anchor.Year - 1 : anchor.Year;
+            var periods = version.Frequency == Frequency.Daily ? Periods(Frequency.Daily, anchor, through)
+                : Enumerable.Range(yearStart, through.Year - yearStart + 1)
+                    .SelectMany(year => ForYear(version, year, presets));
+            foreach (var period in periods.Where(x => x.Start >= version.EffectiveFrom && x.Start <= through &&
+                (previous is null ? x.End >= from : x.Start >= from)))
+            {
+                // A newer version takes over from its effective start, including periods the older rule would generate.
+                if (VersionAt(report.Versions, period.Start)?.Id != version.Id) continue;
+                candidates.Add((version, period));
+                break;
+            }
+        }
+        var candidate = candidates.OrderBy(x => x.Period.Start).ThenByDescending(x => x.Version.VersionNumber).FirstOrDefault();
+        if (candidate.Version is null) return null;
+        var (selectedVersion, planned) = candidate;
+        var existing = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == report.Id &&
+            (x.PeriodKey == planned.Key || (x.PeriodStart <= planned.End && x.PeriodEnd >= planned.Start)))
+            .OrderBy(x => x.PeriodStart).FirstOrDefaultAsync(ct);
+        if (existing is not null) return new(existing.Id, existing.PeriodLabel, false);
+
+        var components = await db.ComponentDefinitions.AsNoTracking().Where(x => x.DefinitionVersionId == selectedVersion.Id)
+            .OrderBy(x => x.Name).ToListAsync(ct);
+        var divisions = await db.Divisions.AsNoTracking().Where(x => x.IsActive).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
+        if (!divisions.ContainsKey(report.OwnerDivisionId) || report.SubmittingDivisionId is not Guid submitting || !divisions.ContainsKey(submitting) ||
+            components.Any(x => !divisions.ContainsKey(x.ProviderDivisionId) || !divisions.ContainsKey(report.ReceivingDivisionId ?? x.ReceivingDivisionId)))
+            throw new TrackingValidationException("Configure active coordinating, submitting, and component preparing and receiving divisions.");
+        var deadline = await db.ScheduleRules.AsNoTracking().Where(x => x.DefinitionVersionId == selectedVersion.Id)
+            .OrderByDescending(x => x.CreatedAtUtc).FirstOrDefaultAsync(ct);
+        var assignment = await FinalSubmissionAssignments.Current(db, DateTime.UtcNow).AsNoTracking()
+            .Where(x => x.ReportDefinitionId == report.Id && x.DivisionId == submitting)
+            .OrderByDescending(x => x.EffectiveFromUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
+        var cycle = StageCycle(report, selectedVersion, planned, DeadlineDate(planned.End, deadline), components,
+            divisions, assignment, previous is null ? "FirstCycleGenerated" : "NextCycleGenerated");
+        return new(cycle.Id, cycle.PeriodLabel, true);
+    }
+
+    private ReportCycle StageCycle(ReportDefinition report, DefinitionVersion version,
+        (string Key, string Label, DateOnly Start, DateOnly End) period, DateOnly deadline,
+        IReadOnlyCollection<ComponentDefinition> components, IReadOnlyDictionary<Guid, string> divisions,
+        ResponsibilityAssignment? submitter, string auditAction)
+    {
+        var localDue = DateTime.SpecifyKind(deadline.ToDateTime(version.DueTime), DateTimeKind.Unspecified);
+        var due = TimeZoneInfo.ConvertTimeToUtc(localDue, TrackingRules.Dhaka);
+        var cycle = new ReportCycle { ReportDefinitionId = report.Id, DefinitionVersionId = version.Id, PeriodKey = period.Key,
+            PeriodLabel = period.Label, PeriodStart = period.Start, PeriodEnd = period.End };
+        var main = new TrackingObligation { ReportCycleId = cycle.Id, Type = ObligationType.External, Name = TrackingRules.FinalSubmissionName,
+            AccountableDivisionId = report.SubmittingDivisionId!.Value, PrimaryAssigneeId = submitter?.PrimaryAssigneeId,
+            AlternateAssigneeId = submitter?.AlternateAssigneeId, Recipient = report.SubmissionDestination(),
+            OriginalDueAtUtc = due, EffectiveDueAtUtc = due,
+            ReceiptStatus = version.ReceiptConfirmationRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
+            EvidenceStatus = EvidenceStatus.Missing };
+        cycle.Obligations.Add(main);
+        foreach (var component in components)
+        {
+            var receiving = report.ReceivingDivisionId ?? component.ReceivingDivisionId;
+            var componentDue = due.AddDays(-ComponentValidation.DeadlineLeadDays(component, version.ComponentDeadlineOffsetDays));
+            cycle.Obligations.Add(new TrackingObligation { ReportCycleId = cycle.Id, ParentObligationId = main.Id, Type = ObligationType.Internal,
+                ComponentDefinitionId = component.Id, Name = component.Name, AccountableDivisionId = component.ProviderDivisionId,
+                ReceivingDivisionId = receiving, Recipient = divisions[receiving], OriginalDueAtUtc = componentDue, EffectiveDueAtUtc = componentDue,
+                ReceiptStatus = ReceiptStatus.NotRequired, EvidenceStatus = EvidenceStatus.NotRequired });
+        }
+        report.UpdatedAtUtc = DateTime.UtcNow;
+        db.ReportCycles.Add(cycle);
+        db.AuditEvents.Add(new AuditEvent { EntityType = nameof(ReportCycle), EntityId = cycle.Id, Action = auditAction,
+            DataJson = JsonSerializer.Serialize(new { report.Id, period.Key, period.Start, period.End, ComponentCount = components.Count }) });
+        return cycle;
+    }
+
     public async Task<YearlyCyclePreview> PreviewYearAsync(int year, Guid? reportId, CancellationToken ct)
     {
         ValidateYear(year);
@@ -81,7 +200,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 var componentDeadlines = existingCycle is null
                     ? components.GetValueOrDefault(version.Id, [])
                         .Select(component => new ComponentDeadlinePlanItem(component.Id, component.Name,
-                            finalDeadline.AddDays(-ComponentLeadDays(component, version.ComponentDeadlineOffsetDays))))
+                            finalDeadline.AddDays(-ComponentValidation.DeadlineLeadDays(component, version.ComponentDeadlineOffsetDays))))
                         .ToArray()
                     : existingCycle.Obligations.Where(x => x.Type == ObligationType.Internal).OrderBy(x => x.Name)
                         .Select(component => new ComponentDeadlinePlanItem(component.Id, component.Name, DhakaDate(component.OriginalDueAtUtc)))
@@ -127,39 +246,13 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 warnings.Add($"{report.Code} / {item.PeriodKey}: check the report's coordinating and final submitting divisions."); skipped++; continue;
             }
             var components = await db.ComponentDefinitions.Where(x => x.DefinitionVersionId == version.Id).OrderBy(x => x.Name).ToListAsync(ct);
-            if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
-                (c.PrimaryAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId)) ||
-                (c.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.AlternateAssigneeId && x.DivisionId == c.ProviderDivisionId))))
+            if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId)))
             {
                 warnings.Add($"{report.Code} / {item.PeriodKey}: complete component responsibilities before generating this cycle."); skipped++; continue;
             }
-            var dueDate = item.FinalDeadline ?? item.PeriodEnd;
-            var localDue = DateTime.SpecifyKind(dueDate.ToDateTime(version.DueTime), DateTimeKind.Unspecified);
-            var dueUtc = TimeZoneInfo.ConvertTimeToUtc(localDue, TrackingRules.Dhaka);
-            var cycle = new ReportCycle { ReportDefinitionId = report.Id, DefinitionVersionId = version.Id, PeriodKey = item.PeriodKey,
-                PeriodLabel = item.PeriodLabel, PeriodStart = item.PeriodStart, PeriodEnd = item.PeriodEnd };
-            var main = new TrackingObligation { ReportCycleId = cycle.Id, Type = ObligationType.External, Name = TrackingRules.FinalSubmissionName,
-                AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = assignment?.PrimaryAssigneeId, AlternateAssigneeId = assignment?.AlternateAssigneeId,
-                Recipient = report.SubmissionDestination(), OriginalDueAtUtc = dueUtc, EffectiveDueAtUtc = dueUtc,
-                ReceiptStatus = version.ReceiptConfirmationRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
-                EvidenceStatus = EvidenceStatus.Missing };
-            cycle.Obligations.Add(main);
-            foreach (var component in components)
-            {
-                var leadDays = ComponentLeadDays(component, version.ComponentDeadlineOffsetDays);
-                var componentDueUtc = dueUtc.AddDays(-leadDays);
-                cycle.Obligations.Add(new TrackingObligation { ReportCycleId = cycle.Id, ParentObligationId = main.Id, Type = ObligationType.Internal,
-                    Name = component.Name, AccountableDivisionId = component.ProviderDivisionId, PrimaryAssigneeId = component.PrimaryAssigneeId,
-                    AlternateAssigneeId = component.AlternateAssigneeId, ReceivingDivisionId = report.ReceivingDivisionId ?? component.ReceivingDivisionId,
-                    ContributorsJson = JsonSerializer.Serialize(ComponentValidation.AssignedContributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
-                    Recipient = activeDivisions[report.ReceivingDivisionId ?? component.ReceivingDivisionId], OriginalDueAtUtc = componentDueUtc,
-                    EffectiveDueAtUtc = componentDueUtc, ReceiptStatus = ReceiptStatus.NotRequired, EvidenceStatus = EvidenceStatus.NotRequired });
-                componentsCreated++;
-            }
-            report.UpdatedAtUtc = DateTime.UtcNow;
-            db.ReportCycles.Add(cycle);
-            db.AuditEvents.Add(new AuditEvent { EntityType = nameof(ReportCycle), EntityId = cycle.Id, Action = "YearlyCyclesManuallyGenerated",
-                DataJson = JsonSerializer.Serialize(new { year, report.Id, item.PeriodKey, item.PeriodStart, item.PeriodEnd, ComponentCount = components.Count }) });
+            StageCycle(report, version, (item.PeriodKey, item.PeriodLabel, item.PeriodStart, item.PeriodEnd),
+                item.FinalDeadline ?? item.PeriodEnd, components, activeDivisions, assignment, "YearlyCyclesManuallyGenerated");
+            componentsCreated += components.Count;
             cyclesCreated++;
         }
         if (cyclesCreated > 0) await db.SaveChangesAsync(ct);
@@ -195,11 +288,8 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             var mainAssignment = ResolveFinalAssignment(report, assignments, activeUsers);
             if (!activeDivisions.ContainsKey(report.OwnerDivisionId) || !report.SubmittingDivisionId.HasValue || !activeDivisions.ContainsKey(report.SubmittingDivisionId.Value))
             { warnings.Add($"{report.Code}: check the coordinating and final submitting divisions in the report definition."); continue; }
-            var destination = report.SubmissionDestination();
-            if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
-                (c.PrimaryAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId)) ||
-                (c.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.AlternateAssigneeId && x.DivisionId == c.ProviderDivisionId))))
-            { warnings.Add($"{report.Code}: components need active preparing and receiving divisions, and any assigned preparers must be active members of the preparing division."); continue; }
+            if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId)))
+            { warnings.Add($"{report.Code}: components need active preparing and receiving divisions."); continue; }
             var schedule = version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom);
             var periods = schedule is null ? Periods(version.Frequency, today, throughLocalDate)
                 : schedule.Periods(today, LastStart(version, throughLocalDate), includeInProgress: true);
@@ -208,54 +298,15 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 var key = $"{report.Id:N}:{period.Key}";
                 if (existingKeys.Contains(key) || (schedule is not null && existing.Any(x => x.ReportDefinitionId == report.Id &&
                     x.PeriodStart <= period.End && x.PeriodEnd >= period.Start))) continue;
-                var dueDate = DeadlineDate(period.End, schedules.GetValueOrDefault(version.Id));
-                var localDue = DateTime.SpecifyKind(dueDate.ToDateTime(version.DueTime), DateTimeKind.Unspecified);
-                var mainDueUtc = TimeZoneInfo.ConvertTimeToUtc(localDue, TrackingRules.Dhaka);
-                var cycle = new ReportCycle { ReportDefinitionId = report.Id, DefinitionVersionId = version.Id, PeriodKey = period.Key,
-                    PeriodLabel = period.Label, PeriodStart = period.Start, PeriodEnd = period.End };
-                var main = new TrackingObligation { ReportCycleId = cycle.Id, Type = ObligationType.External, Name = TrackingRules.FinalSubmissionName,
-                    AccountableDivisionId = report.SubmittingDivisionId.Value, PrimaryAssigneeId = mainAssignment?.PrimaryAssigneeId, AlternateAssigneeId = mainAssignment?.AlternateAssigneeId,
-                    Recipient = destination, OriginalDueAtUtc = mainDueUtc, EffectiveDueAtUtc = mainDueUtc,
-                    ReceiptStatus = version.ReceiptConfirmationRequired ? ReceiptStatus.AwaitingConfirmation : ReceiptStatus.NotRequired,
-                    EvidenceStatus = EvidenceStatus.Missing };
-                cycle.Obligations.Add(main);
-                foreach (var component in components)
-                {
-                    var leadDays = ComponentLeadDays(component, version.ComponentDeadlineOffsetDays);
-                    var dueUtc = mainDueUtc.AddDays(-leadDays);
-                    cycle.Obligations.Add(new TrackingObligation { ReportCycleId = cycle.Id, ParentObligationId = main.Id, Type = ObligationType.Internal,
-                        Name = component.Name, AccountableDivisionId = component.ProviderDivisionId, PrimaryAssigneeId = component.PrimaryAssigneeId,
-                        AlternateAssigneeId = component.AlternateAssigneeId, ReceivingDivisionId = report.ReceivingDivisionId ?? component.ReceivingDivisionId,
-                        ContributorsJson = JsonSerializer.Serialize(ComponentValidation.AssignedContributors(component.ContributorsJson, component.PrimaryAssigneeId, component.AlternateAssigneeId)),
-                        Recipient = activeDivisions[report.ReceivingDivisionId ?? component.ReceivingDivisionId], OriginalDueAtUtc = dueUtc,
-                        EffectiveDueAtUtc = dueUtc, ReceiptStatus = ReceiptStatus.NotRequired,
-                        EvidenceStatus = EvidenceStatus.NotRequired } );
-                    componentsCreated++;
-                }
-                report.UpdatedAtUtc = DateTime.UtcNow;
-                db.ReportCycles.Add(cycle);
-                db.AuditEvents.Add(new AuditEvent { EntityType = nameof(ReportCycle), EntityId = cycle.Id, Action = "CycleAutomaticallyGenerated",
-                    DataJson = JsonSerializer.Serialize(new { report.Id, period.Key, ComponentCount = components.Count }) });
+                StageCycle(report, version, period, DeadlineDate(period.End, schedules.GetValueOrDefault(version.Id)),
+                    components, activeDivisions, mainAssignment, "CycleAutomaticallyGenerated");
+                componentsCreated += components.Count;
                 existingKeys.Add(key); cyclesCreated++;
             }
         }
         if (cyclesCreated > 0) await db.SaveChangesAsync(ct);
         return new(reports.Count, cyclesCreated, componentsCreated, warnings);
     }
-
-    private static int ParseOffset(string json, int fallback)
-    {
-        try { using var document = JsonDocument.Parse(json); return document.RootElement.TryGetProperty("offsetDays", out var value) ? value.GetInt32() : fallback; }
-        catch (JsonException) { return fallback; }
-    }
-
-    private static int ComponentLeadDays(ComponentDefinition component, int fallback) =>
-        component.DeadlineRuleJson is null ? fallback : ParseOffset(component.DeadlineRuleJson, fallback);
-
-    private static DateOnly DeadlineDate(DateOnly periodEnd, ScheduleRule? schedule) =>
-        schedule?.FixedDay is int fixedDay
-            ? new DateOnly(periodEnd.Year, periodEnd.Month, Math.Min(fixedDay, DateTime.DaysInMonth(periodEnd.Year, periodEnd.Month)))
-            : periodEnd.AddDays(schedule?.OffsetDays ?? 0);
 
     private static DateOnly DhakaDate(DateTime utc) => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(
         utc.Kind == DateTimeKind.Utc ? utc : DateTime.SpecifyKind(utc, DateTimeKind.Utc), TrackingRules.Dhaka));
@@ -271,66 +322,6 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             activeUsers.Any(u => u.Id == a.PrimaryAssigneeId && u.DivisionId == a.DivisionId) &&
             (!a.AlternateAssigneeId.HasValue || activeUsers.Any(u => u.Id == a.AlternateAssigneeId && u.DivisionId == a.DivisionId)))
             .OrderByDescending(a => a.EffectiveFromUtc).ThenBy(a => a.Id).FirstOrDefault();
-
-    private static string RuleCode(Frequency frequency) => frequency switch
-    {
-        Frequency.Weekly => "weekly", Frequency.Biweekly => "twice-monthly", Frequency.Monthly => "monthly",
-        Frequency.Quarterly => "quarterly", Frequency.HalfYearly => "half-yearly", Frequency.Yearly => "yearly",
-        _ => throw new TrackingValidationException("This reporting frequency cannot use yearly bulk generation.")
-    };
-
-    private static IReadOnlyList<(string Key, string Label, DateOnly Start, DateOnly End)> PeriodsForYear(Frequency frequency, int year, SchedulePreset? preset)
-    {
-        var configured = ReadConfiguredPeriods(preset);
-        var periods = new List<(string, string, DateOnly, DateOnly)>();
-        if (frequency is Frequency.Weekly or Frequency.Biweekly)
-        {
-            var count = frequency == Frequency.Weekly ? 4 : 2;
-            var defaults = frequency == Frequency.Weekly ? new (int, int?)[] { (1, 7), (8, 15), (16, 21), (22, null) } : [(1, 15), (16, null)];
-            for (var month = 1; month <= 12; month++) for (var index = 0; index < count; index++)
-            {
-                var source = configured?[index]; var start = ResolveDate(year, month, source?.StartDay ?? defaults[index].Item1);
-                var end = ResolveDate(year, month, source?.EndDay ?? defaults[index].Item2);
-                var suffix = frequency == Frequency.Weekly ? $"W{index + 1}" : $"P{index + 1}";
-                periods.Add(($"{year}-{month:00}-{suffix}", $"{start:dd MMM} - {end:dd MMM yyyy}", start, end));
-            }
-            return periods;
-        }
-        var monthsPerPeriod = frequency switch { Frequency.Monthly => 1, Frequency.Quarterly => 3, Frequency.HalfYearly => 6, _ => 12 };
-        var countPeriods = 12 / monthsPerPeriod;
-        for (var index = 0; index < countPeriods; index++)
-        {
-            var firstMonth = index * monthsPerPeriod + 1; var lastMonth = firstMonth + monthsPerPeriod - 1; var source = configured?[index];
-            var startMonth = source?.StartMonth ?? firstMonth; var endMonth = source?.EndMonth ?? lastMonth;
-            var start = ResolveDate(year, startMonth, source?.StartDay ?? 1); var end = ResolveDate(year, endMonth, source?.EndDay);
-            var key = frequency switch { Frequency.Monthly => $"{year}-{firstMonth:00}", Frequency.Quarterly => $"{year}-Q{index + 1}",
-                Frequency.HalfYearly => $"{year}-H{index + 1}", _ => $"{year}" };
-            var label = frequency switch { Frequency.Monthly => start.ToString("MMMM yyyy", CultureInfo.InvariantCulture),
-                Frequency.Quarterly => $"Q{index + 1} {year}", Frequency.HalfYearly => $"H{index + 1} {year}", _ => year.ToString(CultureInfo.InvariantCulture) };
-            periods.Add((key, label, start, end));
-        }
-        return periods;
-    }
-
-    private static DateOnly ResolveDate(int year, int month, int? day) =>
-        new(year, month, Math.Min(day ?? DateTime.DaysInMonth(year, month), DateTime.DaysInMonth(year, month)));
-
-    private static WeeklyPresetPeriod[]? ReadConfiguredPeriods(SchedulePreset? preset)
-    {
-        if (preset?.WeeklyStartDays is null) return null;
-        return preset.WeeklyStartDays.Split(',').Zip(preset.PeriodEndDays.Split(','), (start, end) =>
-        {
-            var (startDay, startMonth) = DecodeDay(start); var (endDay, endMonth) = DecodeDay(end);
-            return new WeeklyPresetPeriod(startDay!.Value, endDay, startMonth, endMonth);
-        }).ToArray();
-    }
-
-    private static (int? Day, int? Month) DecodeDay(string value)
-    {
-        var parts = value.Split('-');
-        return (parts[^1] == "end" ? null : int.Parse(parts[^1], CultureInfo.InvariantCulture),
-            parts.Length == 2 ? int.Parse(parts[0], CultureInfo.InvariantCulture) : null);
-    }
 
     private static DateOnly LastStart(DefinitionVersion version, DateOnly through) =>
         version.EffectiveTo is DateOnly effectiveTo && effectiveTo < through ? effectiveTo : through;

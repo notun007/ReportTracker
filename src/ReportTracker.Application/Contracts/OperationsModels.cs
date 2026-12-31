@@ -60,6 +60,7 @@ public sealed record YearlyCyclePreviewSchedule(string Frequency, string? CycleR
 public sealed record YearlyCyclePreview(int Year, int ReportsEvaluated, int TotalCycles, int NewCycles, int ExistingCycles,
     int SkippedCycles, IReadOnlyList<YearlyCyclePlanItem> Items, YearlyCyclePreviewSchedule? Schedule = null);
 public sealed record GenerateYearlyCyclesRequest(Guid? ReportId, IReadOnlyList<string>? PeriodKeys = null);
+public sealed record GenerateCycleResult(Guid CycleId, string PeriodLabel, bool Created);
 public sealed record YearlyCycleGenerationResult(int Year, int ReportsEvaluated, int CyclesCreated, int ExistingCycles,
     int SkippedCycles, int ComponentsCreated, IReadOnlyList<string> Warnings);
 

@@ -2666,6 +2666,10 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         .HasColumnType("RAW(16)")
                         .HasColumnName("alternate_assignee_id");
 
+                    b.Property<Guid?>("ComponentDefinitionId")
+                        .HasColumnType("RAW(16)")
+                        .HasColumnName("component_definition_id");
+
                     b.Property<string>("ContributorsJson")
                         .HasColumnType("NCLOB")
                         .HasColumnName("contributors_json");
@@ -2759,6 +2763,9 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
 
                     b.HasIndex("AccountableDivisionId")
                         .HasDatabaseName("ix_rt_tracking_obligations_accountable_division_id");
+
+                    b.HasIndex("ComponentDefinitionId")
+                        .HasDatabaseName("ix_rt_tracking_obligations_component_definition_id");
 
                     b.HasIndex("ReceivingDivisionId")
                         .HasDatabaseName("ix_rt_tracking_obligations_receiving_division_id");
@@ -2982,6 +2989,12 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         .IsRequired()
                         .HasConstraintName("fk_rt_tracking_obligations_rt_divisions_accountable_division_id");
 
+                    b.HasOne("ReportTracker.Domain.Entities.ComponentDefinition", "ComponentDefinition")
+                        .WithMany()
+                        .HasForeignKey("ComponentDefinitionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_rt_tracking_obligations_rt_component_definitions_component_definition_id");
+
                     b.HasOne("ReportTracker.Domain.Entities.Division", null)
                         .WithMany()
                         .HasForeignKey("ReceivingDivisionId")
@@ -2994,6 +3007,8 @@ namespace ReportTracker.Infrastructure.Persistence.OracleMigrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_rt_tracking_obligations_rt_report_cycles_report_cycle_id");
+
+                    b.Navigation("ComponentDefinition");
 
                     b.Navigation("ReportCycle");
                 });

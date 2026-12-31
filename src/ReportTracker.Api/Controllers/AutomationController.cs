@@ -11,6 +11,13 @@ namespace ReportTracker.Api.Controllers;
 [ApiController, Authorize, Route("api/automation")]
 public sealed class AutomationController(ICycleGenerationService generator, TrackingAccess access, ReportTrackerDbContext db) : ControllerBase
 {
+    [HttpPost("reports/{reportId:guid}/cycle")]
+    public async Task<ActionResult<GenerateCycleResult>> GenerateOne(Guid reportId, CancellationToken ct)
+    {
+        await access.RequireAsync(AccessPermissions.Cycles, ct);
+        return Ok(await generator.GenerateOneAsync(reportId, ct));
+    }
+
     [HttpPost("generate-cycles")]
     public async Task<ActionResult<GenerationResult>> GenerateCycles([FromQuery] DateOnly through, CancellationToken ct)
     {

@@ -1,12 +1,27 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using ReportTracker.Application.Contracts;
+using ReportTracker.Domain.Entities;
 using ReportTracker.Infrastructure.Persistence;
 
 namespace ReportTracker.Infrastructure.Services;
 
 public static class ComponentValidation
 {
+    public static int DeadlineLeadDays(ComponentDefinition component, int fallback)
+    {
+        if (component.DeadlineRuleJson is null) return fallback;
+        try
+        {
+            using var document = JsonDocument.Parse(component.DeadlineRuleJson);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("offsetDays", out var offset) &&
+                offset.ValueKind == JsonValueKind.Number && offset.TryGetInt32(out var days) && days is >= 0 and <= 365
+                ? days : fallback;
+        }
+        catch (JsonException) { return fallback; }
+    }
+
     public static IReadOnlyList<ComponentContributorItem> Contributors(string? json, Guid? primary, Guid? deputy)
     {
         if (json is not null) return JsonSerializer.Deserialize<ComponentContributorItem[]>(json) ?? [];

@@ -137,6 +137,8 @@ public sealed class ReportTrackerDbContext(DbContextOptions<ReportTrackerDbConte
             .HasOne<Division>().WithMany().HasForeignKey(x => x.ReceivingDivisionId).OnDelete(DeleteBehavior.Restrict);
         modelBuilder.Entity<TrackingObligation>()
             .HasOne(x => x.ReportCycle).WithMany(x => x.Obligations).HasForeignKey(x => x.ReportCycleId).OnDelete(DeleteBehavior.Restrict);
+        modelBuilder.Entity<TrackingObligation>()
+            .HasOne(x => x.ComponentDefinition).WithMany().HasForeignKey(x => x.ComponentDefinitionId).OnDelete(DeleteBehavior.Restrict);
         modelBuilder.Entity<SendingEvent>()
             .HasOne(x => x.TrackingObligation).WithMany(x => x.SendingEvents).HasForeignKey(x => x.TrackingObligationId).OnDelete(DeleteBehavior.Restrict);
 

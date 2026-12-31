@@ -88,6 +88,10 @@ public sealed record CreateCycleRequest(
     [Range(2000, 9998)] int? ReportingYear = null);
 public sealed record ReportingCycleItem(Guid Id, string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd,
     IReadOnlyList<CycleObligationItem> Obligations, string CycleRuleName = "Regular Rule");
+public sealed record ManualCycleComponent(string Name, int DeadlineLeadDays);
+public sealed record ManualCyclePeriod(string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd,
+    string Frequency, string CycleRuleName, DateTime FinalDueAtUtc, bool ReceiptRequired, IReadOnlyList<ManualCycleComponent> Components);
+public sealed record ManualCyclePeriods(int Year, string? SelectedPeriodKey, IReadOnlyList<ManualCyclePeriod> Periods);
 public sealed record CycleObligationItem(string Name, string Type, Guid DivisionId, string DivisionName,
     Guid? PrimaryAssigneeId, string? PrimaryAssigneeName, Guid? AlternateAssigneeId, string? AlternateAssigneeName,
     string Recipient, DateTime DueAtUtc, bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null,
@@ -95,7 +99,7 @@ public sealed record CycleObligationItem(string Name, string Type, Guid Division
 public sealed record CreateObligationRequest(
     [Required, StringLength(250)] string Name, string Type, Guid DivisionId, Guid? PrimaryAssigneeId,
     Guid? AlternateAssigneeId, [Required, StringLength(4000)] string Recipient, DateTime DueAtUtc,
-    bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null);
+    bool ReceiptRequired, bool EvidenceRequired, Guid? ReceivingDivisionId = null, Guid? ComponentDefinitionId = null);
 
 public sealed record ComponentItem(
     Guid Id, Guid DefinitionVersionId, string Name, string? Description,

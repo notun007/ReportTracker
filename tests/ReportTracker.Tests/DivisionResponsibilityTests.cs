@@ -470,10 +470,74 @@ public sealed class DivisionResponsibilityTests
     }
 
     [Fact]
+    public async Task Manual_cycle_periods_use_the_configured_rule_and_revalidate_the_selection()
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var controller = Controller(db, f.Coordinator.Id);
+        var version = Assert.Single(f.Report.Versions);
+        version.EffectiveFrom = new(2027, 1, 1);
+        version.Frequency = Frequency.Weekly;
+        var rule = new CycleRuleName { Frequency = Frequency.Weekly, Name = "Friday Rule", NormalizedName = "FRIDAY RULE",
+            Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = DayOfWeek.Friday, DaysAfterStart = 6 };
+        version.CycleRuleNameId = rule.Id;
+        db.AddRange(rule, new ScheduleRule { DefinitionVersionId = version.Id, PeriodConvention = "PeriodEndPlusCalendarDays", OffsetDays = 2 });
+        await db.SaveChangesAsync();
+
+        var options = await GetPeriods(2027);
+        var first = options.Periods[0];
+        Assert.Equal("Friday Rule", first.CycleRuleName);
+        Assert.Equal(new DateOnly(2027, 1, 1), first.PeriodStart);
+        Assert.Equal(new DateOnly(2027, 1, 7), first.PeriodEnd);
+        Assert.Equal(new DateTime(2027, 1, 9, 11, 0, 0, DateTimeKind.Utc), first.FinalDueAtUtc);
+        Assert.Equal(2, first.Components.Count);
+        var draft = new CreateCycleRequest("client-key", "Client label", first.PeriodStart, first.PeriodEnd,
+            [new("Final report", "BB", f.D.Id, null, null, "BB", first.FinalDueAtUtc, false, true)], 2027);
+
+        await Assert.ThrowsAsync<TrackingValidationException>(() =>
+            controller.CreateCycle(f.Report.Id, draft with { PeriodEnd = draft.PeriodEnd.AddDays(1) }, default));
+        Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, draft, default));
+        Assert.Equal(first.PeriodKey, (await db.ReportCycles.SingleAsync()).PeriodKey);
+        Assert.DoesNotContain((await GetPeriods(2027)).Periods, x => x.PeriodKey == first.PeriodKey);
+        await Assert.ThrowsAsync<TrackingConflictException>(() => controller.CreateCycle(f.Report.Id, draft, default));
+
+        async Task<ManualCyclePeriods> GetPeriods(int year) =>
+            Assert.IsType<ManualCyclePeriods>(Assert.IsType<OkObjectResult>(
+                (await controller.GetManualCyclePeriods(f.Report.Id, year, default)).Result).Value);
+    }
+
+    [Theory]
+    [InlineData(Frequency.Weekly, 1, 7, 48)]
+    [InlineData(Frequency.Biweekly, 1, 15, 24)]
+    [InlineData(Frequency.Monthly, 1, 31, 12)]
+    [InlineData(Frequency.Quarterly, 3, 31, 4)]
+    [InlineData(Frequency.HalfYearly, 6, 30, 2)]
+    [InlineData(Frequency.Yearly, 12, 31, 1)]
+    public async Task Manual_period_options_follow_regular_frequency_boundaries(Frequency frequency, int endMonth, int endDay, int count)
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var version = Assert.Single(f.Report.Versions);
+        version.EffectiveFrom = new(2027, 1, 1);
+        version.Frequency = frequency;
+        await db.SaveChangesAsync();
+
+        var options = Assert.IsType<ManualCyclePeriods>(Assert.IsType<OkObjectResult>(
+            (await Controller(db, f.Coordinator.Id).GetManualCyclePeriods(f.Report.Id, 2027, default)).Result).Value);
+        Assert.Equal(count, options.Periods.Count);
+        var first = options.Periods[0];
+        Assert.Equal("Regular Rule", first.CycleRuleName);
+        Assert.Equal(new DateOnly(2027, 1, 1), first.PeriodStart);
+        Assert.Equal(new DateOnly(2027, endMonth, endDay), first.PeriodEnd);
+    }
+
+    [Fact]
     public async Task Manual_cycle_accepts_an_unassigned_component_and_rejects_a_preparer_from_another_division()
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        Assert.Single(f.Report.Versions).Frequency = Frequency.AdHoc;
+        await db.SaveChangesAsync();
         var year = Today().Year;
         var due = DateTime.UtcNow.AddDays(2);
         CreateCycleRequest Request(Guid? preparer) =>
@@ -485,8 +549,9 @@ public sealed class DivisionResponsibilityTests
         Assert.Empty(await db.ReportCycles.ToListAsync());
 
         Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, Request(null), default));
-        var task = await db.TrackingObligations.SingleAsync(x => x.Type == ObligationType.Internal);
+        var task = await db.TrackingObligations.SingleAsync(x => x.Type == ObligationType.Internal && x.AccountableDivisionId == f.A.Id);
         Assert.Null(task.PrimaryAssigneeId);
+        Assert.NotNull(task.ComponentDefinitionId);
         Assert.Equal(f.A.Id, task.AccountableDivisionId);
         Assert.Equal(f.C.Id, task.ReceivingDivisionId);
     }
@@ -512,8 +577,9 @@ public sealed class DivisionResponsibilityTests
         Assert.Equal(1, created);
         var tasks = await db.TrackingObligations.Where(x => x.Type == ObligationType.Internal).ToListAsync();
         Assert.Equal(2, tasks.Count);
-        Assert.Null(Assert.Single(tasks, x => x.AccountableDivisionId == f.A.Id).PrimaryAssigneeId);
-        Assert.Equal(assigned.PrimaryAssigneeId, Assert.Single(tasks, x => x.AccountableDivisionId == f.B.Id).PrimaryAssigneeId);
+        Assert.All(tasks, task => Assert.Null(task.PrimaryAssigneeId));
+        Assert.Equal(unassigned.Id, Assert.Single(tasks, x => x.AccountableDivisionId == f.A.Id).ComponentDefinitionId);
+        Assert.Equal(assigned.Id, Assert.Single(tasks, x => x.AccountableDivisionId == f.B.Id).ComponentDefinitionId);
     }
 
     [Fact]
@@ -521,6 +587,8 @@ public sealed class DivisionResponsibilityTests
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        Assert.Single(f.Report.Versions).Frequency = Frequency.AdHoc;
+        await db.SaveChangesAsync();
         var controller = Controller(db, f.Coordinator.Id);
         var year = Today().Year; var januaryStart = new DateOnly(year, 1, 1); var januaryEnd = new DateOnly(year, 1, 31);
         CreateCycleRequest Request(Guid division, Guid officer, string key = "manual", DateOnly? start = null, DateOnly? end = null, int? reportingYear = null) =>
@@ -529,7 +597,8 @@ public sealed class DivisionResponsibilityTests
         await Assert.ThrowsAsync<TrackingValidationException>(() => controller.CreateCycle(f.Report.Id, Request(f.C.Id, f.Coordinator.Id), default));
         Assert.Empty(await db.ReportCycles.ToListAsync());
         Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, Request(f.D.Id, f.Submitter.Id), default));
-        Assert.Equal(f.D.Id, (await db.TrackingObligations.SingleAsync()).AccountableDivisionId);
+        Assert.Equal(f.D.Id, (await db.TrackingObligations.SingleAsync(x => x.Type == ObligationType.External)).AccountableDivisionId);
+        Assert.Equal(2, await db.TrackingObligations.CountAsync(x => x.ComponentDefinitionId.HasValue));
         await Assert.ThrowsAsync<TrackingConflictException>(() =>
             controller.CreateCycle(f.Report.Id, Request(f.D.Id, f.Submitter.Id), default));
         var duplicateStart = await Assert.ThrowsAsync<TrackingConflictException>(() => controller.CreateCycle(f.Report.Id,
@@ -566,7 +635,7 @@ public sealed class DivisionResponsibilityTests
     private static DateOnly Today() => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TrackingRules.Dhaka));
 
     [Fact]
-    public async Task Component_contributors_are_snapshotted_and_only_the_lead_gets_handover_access()
+    public async Task Unsent_component_tasks_follow_the_current_team_and_only_the_lead_can_send()
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
@@ -575,6 +644,9 @@ public sealed class DivisionResponsibilityTests
         var reviewer = new AppUser { EmployeeId = "reviewer", DisplayName = "Reviewer", Email = "reviewer@example.test", DivisionId = f.A.Id };
         var preparer = new AppUser { EmployeeId = "preparer", DisplayName = "Preparer", Email = "preparer@example.test", DivisionId = f.A.Id };
         db.Users.AddRange(reviewer, preparer);
+        var preparerRole = await db.Roles.SingleAsync(x => x.Code == "REPORT_PREPARER");
+        db.UserRoles.AddRange(new UserRole { UserId = preparer.Id, RoleId = preparerRole.Id },
+            new UserRole { UserId = reviewer.Id, RoleId = preparerRole.Id });
         await db.SaveChangesAsync();
         var controller = new ComponentsController(db, new TrackingAccess(db, new Actor(f.Coordinator.Id)));
         var contributors = new ComponentContributorItem[] { new(lead, "LeadPreparer"), new(lead, "Preparer"),
@@ -588,12 +660,70 @@ public sealed class DivisionResponsibilityTests
 
         await scope.ServiceProvider.GetRequiredService<ICycleGenerationService>().GenerateAsync(Today(), default);
         var task = await db.TrackingObligations.SingleAsync(x => x.Name == "Component A");
-        Assert.Equal(contributors, ComponentValidation.Contributors(task.ContributorsJson, task.PrimaryAssigneeId, task.AlternateAssigneeId));
+        Assert.Equal(component.Id, task.ComponentDefinitionId);
+        Assert.Null(task.ContributorsJson);
         Assert.True(await new TrackingAccess(db, new Actor(lead)).AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
         Assert.False(await new TrackingAccess(db, new Actor(preparer.Id)).AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
         Assert.False(await new TrackingAccess(db, new Actor(reviewer.Id)).AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
-        await controller.SetContributors(f.Report.Id, component.Id, new([new(lead, "LeadPreparer")]), default);
-        Assert.Equal(contributors, ComponentValidation.Contributors(task.ContributorsJson, task.PrimaryAssigneeId, task.AlternateAssigneeId));
+        await controller.SetContributors(f.Report.Id, component.Id, new([new(preparer.Id, "LeadPreparer")]), default);
+        Assert.False(await new TrackingAccess(db, new Actor(lead)).AuthorizedObligations().AnyAsync(x => x.Id == task.Id));
+        Assert.True(await new TrackingAccess(db, new Actor(preparer.Id)).AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
+        Assert.Null(task.PrimaryAssigneeId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task First_cycle_and_completed_final_submission_create_one_period_and_reuse_a_manual_next_cycle(bool manuallyOpened)
+    {
+        var actor = new MutableActor();
+        using var provider = Provider(actor); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        actor.UserId = f.Submitter.Id;
+        var version = Assert.Single(f.Report.Versions);
+        var rule = new CycleRuleName { Name = "Sunday Rule", NormalizedName = "SUNDAY RULE", Frequency = Frequency.Weekly,
+            Calculation = CyclePeriodCalculation.WeekdayBased, StartWeekday = DayOfWeek.Sunday, DaysAfterStart = 6 };
+        db.CycleRuleNames.Add(rule);
+        version.Frequency = Frequency.Weekly;
+        version.EffectiveFrom = Today().AddDays(1);
+        version.CycleRuleNameId = rule.Id;
+        await db.SaveChangesAsync();
+        var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
+        var first = await generator.GenerateOneAsync(f.Report.Id, default);
+        Assert.True(first.Created);
+        Assert.False((await generator.GenerateOneAsync(f.Report.Id, default)).Created);
+        var cycle = await db.ReportCycles.Include(x => x.Obligations).SingleAsync();
+        Assert.Equal(rule.WeeklySchedule(version.EffectiveFrom)!.FirstStart, cycle.PeriodStart);
+        Assert.Equal(first.CycleId, cycle.Id);
+        var nextStart = cycle.PeriodEnd.AddDays(1);
+        var manualOptions = Assert.IsType<ManualCyclePeriods>(Assert.IsType<OkObjectResult>(
+            (await Controller(db, f.Coordinator.Id).GetManualCyclePeriods(f.Report.Id, null, default)).Result).Value);
+        Assert.Equal(nextStart.Year, manualOptions.Year);
+        Assert.Equal(nextStart, manualOptions.Periods.Single(x => x.PeriodKey == manualOptions.SelectedPeriodKey).PeriodStart);
+        Assert.DoesNotContain(manualOptions.Periods, x => x.PeriodKey == cycle.PeriodKey);
+        var main = Assert.Single(cycle.Obligations, x => x.Type == ObligationType.External);
+        foreach (var task in cycle.Obligations.Where(x => x.Type == ObligationType.Internal)) task.SendingStatus = SendingStatus.Sent;
+        await db.SaveChangesAsync();
+        Guid? manualId = null;
+        if (manuallyOpened)
+        {
+            var manual = new CreateCycleRequest("next", "Next", nextStart, nextStart.AddDays(rule.DaysAfterStart!.Value),
+                [new("Final report", "BB", f.D.Id, null, null, "BB", DateTime.UtcNow.AddDays(2), false, true)], nextStart.Year);
+            Assert.IsType<CreatedResult>(await Controller(db, f.Coordinator.Id).CreateCycle(f.Report.Id, manual, default));
+            manualId = (await db.ReportCycles.SingleAsync(x => x.PeriodStart == nextStart)).Id;
+        }
+        var service = scope.ServiceProvider.GetRequiredService<ITrackingService>();
+        RecordSendingCommand Sending(bool partial) => new(DateTime.UtcNow.AddMinutes(-1), "BB", "Email", null,
+            partial, partial ? ["Draft section"] : null, null, Convert.ToBase64String(main.RowVersion));
+        Assert.True(await service.RecordSendingAsync(main.Id, Sending(true), default));
+        Assert.Equal(manuallyOpened ? 2 : 1, await db.ReportCycles.CountAsync());
+        Assert.True(await service.RecordSendingAsync(main.Id, Sending(false), default));
+        Assert.Equal(2, await db.ReportCycles.CountAsync());
+        var next = await db.ReportCycles.Include(x => x.Obligations).SingleAsync(x => x.PeriodStart == nextStart);
+        if (manualId.HasValue) Assert.Equal(manualId.Value, next.Id);
+        Assert.Equal(2, next.Obligations.Count(x => x.ComponentDefinitionId.HasValue));
+        Assert.All(await db.SendingEvents.Where(x => x.TrackingObligationId == main.Id).ToListAsync(),
+            sending => Assert.Equal(f.Submitter.Id, sending.ActingUserId));
     }
 
     [Fact]
@@ -638,10 +768,11 @@ public sealed class DivisionResponsibilityTests
         Assert.Equal(item.SubmissionDestination, automatic.Recipient);
         Assert.IsType<NoContentResult>(await controller.SetSubmissionDestination(report.Id, new(other.Id, [unrelated.Id]), default));
         var manualDate = new DateOnly(Today().Year + 1, 1, 1);
-        var manual = new CreateCycleRequest("new-destination", "New destination", manualDate, manualDate,
+        var manual = new CreateCycleRequest("new-destination", "New destination", manualDate, manualDate.AddMonths(1).AddDays(-1),
             [new CreateObligationRequest("Final submission", "BB", f.D.Id, f.Submitter.Id, null, "Client value", DateTime.UtcNow.AddDays(1), false, true)], manualDate.Year);
         Assert.IsType<CreatedResult>(await controller.CreateCycle(report.Id, manual, default));
-        var saved = await db.TrackingObligations.SingleAsync(x => x.ReportCycle.PeriodKey == "new-destination");
+        var saved = await db.TrackingObligations.SingleAsync(x => x.ReportCycle.ReportDefinitionId == report.Id &&
+            x.ReportCycle.PeriodStart == manualDate && x.Type == ObligationType.External);
         Assert.Equal("Other organization — Audit", saved.Recipient);
         Assert.Equal("External Audit Office — Audit; Supervision", automatic.Recipient);
         Assert.Equal(unrelated.Id, (await db.ReportSubmissionDepartments.SingleAsync(x => x.ReportDefinitionId == report.Id)).DepartmentId);
@@ -676,7 +807,7 @@ public sealed class DivisionResponsibilityTests
         Assert.Equal(4, await db.AuditEvents.CountAsync(x => x.Action.StartsWith("SubmissionRecipient")));
     }
 
-    private static ServiceProvider Provider()
+    private static ServiceProvider Provider(ICurrentUser? actor = null)
     {
         var services = new ServiceCollection();
         services.AddInfrastructure(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string,string?>
@@ -686,10 +817,12 @@ public sealed class DivisionResponsibilityTests
         }).Build());
         services.RemoveAll<DbContextOptions<ReportTrackerDbContext>>();
         services.AddSingleton(new DbContextOptionsBuilder<ReportTrackerDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        if (actor is not null) services.AddSingleton(actor);
         return services.BuildServiceProvider();
     }
     private static SetupController Controller(ReportTrackerDbContext db, Guid actor) => new(db, new TrackingAccess(db, new Actor(actor)), new PasswordHasher<AppUser>());
     private sealed record Actor(Guid UserId) : ICurrentUser;
+    private sealed class MutableActor : ICurrentUser { public Guid UserId { get; set; } }
     private sealed record Fixture(Division A, Division B, Division C, Division D, ReportDefinition Report, AppUser Coordinator, AppUser Submitter);
     private static async Task<Fixture> Seed(ReportTrackerDbContext db)
     {

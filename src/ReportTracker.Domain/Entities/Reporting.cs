@@ -101,6 +101,8 @@ public sealed class ReportCycle : Entity
 
 public sealed class TrackingObligation : Entity
 {
+    public Guid? ComponentDefinitionId { get; set; }
+    public ComponentDefinition? ComponentDefinition { get; set; }
     public string? ContributorsJson { get; set; }
     public bool IsRequired { get; set; } = true;
     public Guid ReportCycleId { get; set; }

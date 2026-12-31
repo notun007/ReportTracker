@@ -90,14 +90,18 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
         var divisions = ActiveUserDivisions();
         var finalSubmitters = FinalSubmissionAssignments.Current(db, DateTime.UtcNow);
+        var liveTaskIds = ComponentContributorAccess.CurrentTeamTasks(db).Select(x => x.Id);
+        var liveAssignments = ComponentContributorAccess.AssignedCurrentTasks(db, UserId, includeContributors).Select(x => x.Id);
         var direct = db.TrackingObligations.Where(x => active.Any() &&
-            (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId ||
+            (liveAssignments.Contains(x.Id) ||
+                (!liveTaskIds.Contains(x.Id) && (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId)) ||
                 (x.Type == ObligationType.External && !x.PrimaryAssigneeId.HasValue && x.SendingStatus != SendingStatus.Sent &&
                  divisions.Contains(x.AccountableDivisionId) && finalSubmitters.Any(a =>
                      a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.AccountableDivisionId &&
                      (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))));
         if (!includeContributors) return direct;
-        var componentIds = ComponentContributorAccess.AssignedComponents(db, UserId).Select(x => x.Id);
+        var componentIds = ComponentContributorAccess.AssignedComponents(db, UserId)
+            .Where(x => !liveTaskIds.Contains(x.Id)).Select(x => x.Id);
         return db.TrackingObligations.Where(x => active.Any() &&
             (direct.Select(a => a.Id).Contains(x.Id) || componentIds.Contains(x.Id)));
     }
