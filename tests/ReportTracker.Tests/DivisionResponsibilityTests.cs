@@ -470,6 +470,53 @@ public sealed class DivisionResponsibilityTests
     }
 
     [Fact]
+    public async Task Manual_cycle_accepts_an_unassigned_component_and_rejects_a_preparer_from_another_division()
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var year = Today().Year;
+        var due = DateTime.UtcNow.AddDays(2);
+        CreateCycleRequest Request(Guid? preparer) =>
+            new("manual", "Manual cycle", new(year, 1, 1), new(year, 1, 31),
+                [new("Final report", "BB", f.D.Id, null, null, "BB", due, false, true),
+                 new("Component A", "Internal", f.A.Id, preparer, null, f.C.Name, due.AddDays(-1), false, false, f.C.Id)], year);
+        var controller = Controller(db, f.Coordinator.Id);
+        await Assert.ThrowsAsync<TrackingValidationException>(() => controller.CreateCycle(f.Report.Id, Request(f.Submitter.Id), default));
+        Assert.Empty(await db.ReportCycles.ToListAsync());
+
+        Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, Request(null), default));
+        var task = await db.TrackingObligations.SingleAsync(x => x.Type == ObligationType.Internal);
+        Assert.Null(task.PrimaryAssigneeId);
+        Assert.Equal(f.A.Id, task.AccountableDivisionId);
+        Assert.Equal(f.C.Id, task.ReceivingDivisionId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Generation_creates_component_tasks_with_or_without_a_lead(bool yearly)
+    {
+        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
+        var unassigned = await db.ComponentDefinitions.SingleAsync(x => x.ProviderDivisionId == f.A.Id);
+        unassigned.PrimaryAssigneeId = null;
+        var assigned = await db.ComponentDefinitions.SingleAsync(x => x.ProviderDivisionId == f.B.Id);
+        await db.SaveChangesAsync();
+
+        var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
+        var today = Today();
+        var created = yearly
+            ? (await generator.GenerateYearAsync(today.Year, f.Report.Id, [today.ToString("yyyy-MM")], default)).CyclesCreated
+            : (await generator.GenerateAsync(today, default)).CyclesCreated;
+
+        Assert.Equal(1, created);
+        var tasks = await db.TrackingObligations.Where(x => x.Type == ObligationType.Internal).ToListAsync();
+        Assert.Equal(2, tasks.Count);
+        Assert.Null(Assert.Single(tasks, x => x.AccountableDivisionId == f.A.Id).PrimaryAssigneeId);
+        Assert.Equal(assigned.PrimaryAssigneeId, Assert.Single(tasks, x => x.AccountableDivisionId == f.B.Id).PrimaryAssigneeId);
+    }
+
+    [Fact]
     public async Task Manual_cycles_match_the_configured_submitting_division()
     {
         using var provider = Provider(); await using var scope = provider.CreateAsyncScope();

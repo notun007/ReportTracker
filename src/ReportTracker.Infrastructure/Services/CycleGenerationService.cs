@@ -128,7 +128,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             }
             var components = await db.ComponentDefinitions.Where(x => x.DefinitionVersionId == version.Id).OrderBy(x => x.Name).ToListAsync(ct);
             if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
-                !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId) ||
+                (c.PrimaryAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId)) ||
                 (c.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.AlternateAssigneeId && x.DivisionId == c.ProviderDivisionId))))
             {
                 warnings.Add($"{report.Code} / {item.PeriodKey}: complete component responsibilities before generating this cycle."); skipped++; continue;
@@ -197,9 +197,9 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             { warnings.Add($"{report.Code}: check the coordinating and final submitting divisions in the report definition."); continue; }
             var destination = report.SubmissionDestination();
             if (components.Any(c => !activeDivisions.ContainsKey(c.ProviderDivisionId) || !activeDivisions.ContainsKey(report.ReceivingDivisionId ?? c.ReceivingDivisionId) ||
-                !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId) ||
+                (c.PrimaryAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.PrimaryAssigneeId && x.DivisionId == c.ProviderDivisionId)) ||
                 (c.AlternateAssigneeId.HasValue && !activeUsers.Any(x => x.Id == c.AlternateAssigneeId && x.DivisionId == c.ProviderDivisionId))))
-            { warnings.Add($"{report.Code}: one or more components need active preparing/receiving divisions and preparing officers."); continue; }
+            { warnings.Add($"{report.Code}: components need active preparing and receiving divisions, and any assigned preparers must be active members of the preparing division."); continue; }
             var schedule = version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom);
             var periods = schedule is null ? Periods(version.Frequency, today, throughLocalDate)
                 : schedule.Periods(today, LastStart(version, throughLocalDate), includeInProgress: true);

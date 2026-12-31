@@ -611,7 +611,6 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             if (item.Type is not ("Internal" or "BB") || item.DueAtUtc.Kind != DateTimeKind.Utc || item.DueAtUtc < new DateTime(2000, 1, 1))
                 throw new TrackingValidationException("Each obligation needs a valid type and deadline in UTC.");
             if (!await db.Divisions.AnyAsync(x => x.Id == item.DivisionId && x.IsActive, ct) ||
-                (item.Type == "Internal" && !primaryAssigneeId.HasValue) ||
                 (primaryAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == primaryAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)) ||
                 (alternateAssigneeId.HasValue && !await db.Users.AnyAsync(x => x.Id == alternateAssigneeId && x.DivisionId == item.DivisionId && x.IsActive, ct)))
                 throw new TrackingValidationException("Primary and alternate assignees must be active members of the accountable division.");
