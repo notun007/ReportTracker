@@ -28,7 +28,8 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var rows = await query.Include(x => x.ReportCycle).ThenInclude(x => x.ReportDefinition)
             .Include(x => x.SendingEvents).Include(x => x.ComponentDefinition).OrderBy(x => x.EffectiveDueAtUtc).ThenBy(x => x.Id).ToListAsync(ct);
         var lateAssignments = await FinalSubmissionAssignments.LoadPendingAsync(db, rows, now, ct);
-        Guid? OwnerFor(TrackingObligation task) => PrimaryAssignee(task) ?? FinalSubmissionAssignments.ForTask(task, lateAssignments)?.PrimaryAssigneeId;
+        Guid? OwnerFor(TrackingObligation task) => FinalSubmissionAssignments.UsesCurrentAssignment(task)
+            ? FinalSubmissionAssignments.ForTask(task, lateAssignments)?.PrimaryAssigneeId : PrimaryAssignee(task);
         var ownerIds = rows.Select(OwnerFor).ToArray();
         var owners = await db.Users.AsNoTracking().Where(x => ownerIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.DisplayName, ct);
@@ -36,14 +37,14 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
         var assigned = await assignedIds.ToHashSetAsync(ct);
         var incoming = await access.AssignedReceivingObligations().Select(x => x.Id).ToHashSetAsync(ct);
         var coordinated = await access.CoordinatedReportIds().ToHashSetAsync(ct);
-        var divisionIds = rows.SelectMany(x => new Guid?[] { x.AccountableDivisionId, ResolveReceivingDivisionId(x) })
+        var divisionIds = rows.SelectMany(x => new Guid?[] { AccountableDivisionFor(x), ResolveReceivingDivisionId(x) })
             .Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         var readiness = await LoadReadinessAsync(rows, ct);
         var readyForSubmission = rows.Count(x => x.Type == ObligationType.External && x.SendingStatus != SendingStatus.Sent &&
             readiness.TryGetValue(x.Id, out var value) && value.Completed == value.Required);
-        var upcoming = rows.Select(x => ToDto(x, owners.GetValueOrDefault(OwnerFor(x) ?? Guid.Empty, "Unassigned"), writable.Contains(x.Id), now, assigned.Contains(x.Id),
+        var upcoming = rows.Select(x => ToDto(x, owners.GetValueOrDefault(OwnerFor(x) ?? Guid.Empty, DefaultOwner(x)), writable.Contains(x.Id), now, assigned.Contains(x.Id),
             readiness.GetValueOrDefault(x.Id), divisions, incoming.Contains(x.Id), coordinated.Contains(x.ReportCycle.ReportDefinitionId))).ToList();
         var performance = Enum.GetValues<SendingStatus>().Select(status => new StatusCountDto(Label(status), rows.Count(x => x.SendingStatus == status))).ToList();
         return new(myPending, dueToday, overdue, readyForSubmission, evidencePending, upcoming, performance);
@@ -56,12 +57,13 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
             .Include(x => x.SendingEvents).Include(x => x.ComponentDefinition).FirstOrDefaultAsync(x => x.Id == id, ct);
         if (row is null) return null;
         var lateAssignments = await FinalSubmissionAssignments.LoadPendingAsync(db, [row], DateTime.UtcNow, ct);
-        var ownerId = PrimaryAssignee(row) ?? FinalSubmissionAssignments.ForTask(row, lateAssignments)?.PrimaryAssigneeId;
+        var ownerId = FinalSubmissionAssignments.UsesCurrentAssignment(row)
+            ? FinalSubmissionAssignments.ForTask(row, lateAssignments)?.PrimaryAssigneeId : PrimaryAssignee(row);
         var owner = await db.Users.Where(x => x.Id == ownerId).Select(x => x.DisplayName).FirstOrDefaultAsync(ct);
-        var divisionIds = new Guid?[] { row.AccountableDivisionId, ResolveReceivingDivisionId(row) }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
+        var divisionIds = new Guid?[] { AccountableDivisionFor(row), ResolveReceivingDivisionId(row) }.Where(x => x.HasValue).Select(x => x!.Value).Distinct().ToArray();
         var divisions = await db.Divisions.AsNoTracking().Where(x => divisionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, x => x.Name, ct);
         var readiness = await LoadReadinessAsync([row], ct);
-        return ToDto(row, owner ?? "Unassigned", await access.AuthorizedObligations(true).AnyAsync(x => x.Id == id, ct), DateTime.UtcNow,
+        return ToDto(row, owner ?? DefaultOwner(row), await access.AuthorizedObligations(true).AnyAsync(x => x.Id == id, ct), DateTime.UtcNow,
             await access.AssignedObligations().AnyAsync(x => x.Id == id, ct),
             readiness.GetValueOrDefault(row.Id), divisions, await access.AssignedReceivingObligations().AnyAsync(x => x.Id == id, ct));
     }
@@ -69,7 +71,8 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
     public async Task<bool> RecordSendingAsync(Guid obligationId, RecordSendingCommand command, CancellationToken ct)
     {
         await access.EnsureActiveAsync(ct);
-        var obligation = await access.AuthorizedObligations(true).Include(x => x.ReportCycle).Include(x => x.ComponentDefinition)
+        var obligation = await access.AuthorizedObligations(true).Include(x => x.ReportCycle).ThenInclude(x => x.ReportDefinition)
+            .Include(x => x.ComponentDefinition)
             .FirstOrDefaultAsync(x => x.Id == obligationId, ct);
         if (obligation is null) return false;
         if (obligation.Type == ObligationType.Internal)
@@ -95,14 +98,18 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
                 .Where(x => x.ParentObligationId == obligation.Id && x.IsRequired && x.ExceptionStatus == ExceptionStatus.None).ToListAsync(ct);
             if (components.Any(x => !IsComplete(x)))
                 throw new TrackingConflictException("Final submission is blocked until all required components are received and their required evidence is verified. Refresh to see pending components.");
-            if (!obligation.PrimaryAssigneeId.HasValue)
+            if (FinalSubmissionAssignments.UsesCurrentAssignment(obligation))
             {
                 var assignments = await FinalSubmissionAssignments.LoadPendingAsync(db, [obligation], DateTime.UtcNow, ct);
                 var submitters = FinalSubmissionAssignments.ForTask(obligation, assignments);
-                if (submitters is null || (submitters.PrimaryAssigneeId != access.UserId && submitters.AlternateAssigneeId != access.UserId))
+                if (submitters is not null && submitters.PrimaryAssigneeId != access.UserId && submitters.AlternateAssigneeId != access.UserId)
                     return false;
-                obligation.PrimaryAssigneeId = submitters.PrimaryAssigneeId;
-                obligation.AlternateAssigneeId = submitters.AlternateAssigneeId;
+                if (!command.IsPartial)
+                {
+                    obligation.AccountableDivisionId = AccountableDivisionFor(obligation);
+                    obligation.PrimaryAssigneeId = submitters?.PrimaryAssigneeId ?? access.UserId;
+                    obligation.AlternateAssigneeId = submitters?.AlternateAssigneeId;
+                }
             }
         }
         db.Entry(obligation).Property(x => x.RowVersion).OriginalValue = Convert.FromBase64String(command.RowVersion);
@@ -166,9 +173,18 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
             assigned,
             readiness?.Required ?? 0, readiness?.Completed ?? 0,
             row.Type == ObligationType.External && readiness is { } value && value.Required == value.Completed,
-            row.AccountableDivisionId, divisions.GetValueOrDefault(row.AccountableDivisionId, "Unknown division"), readiness?.Pending ?? [], incoming,
-            row.ReportCycle.ReportDefinitionId, row.ReportCycle.ReportDefinition.Code, row.ReportCycle.PeriodStart, coordinatorVisible);
+            AccountableDivisionFor(row), divisions.GetValueOrDefault(AccountableDivisionFor(row), "Unknown division"), readiness?.Pending ?? [], incoming,
+            row.ReportCycle.ReportDefinitionId, row.ReportCycle.ReportDefinition.Code, row.ReportCycle.PeriodStart, coordinatorVisible,
+            actual is DateTime sentAt ? DateTime.SpecifyKind(sentAt, DateTimeKind.Utc) : null);
     }
+
+    private static Guid AccountableDivisionFor(TrackingObligation task) =>
+        FinalSubmissionAssignments.UsesCurrentAssignment(task)
+            ? FinalSubmissionAssignments.SubmittingDivisionFor(task) : task.AccountableDivisionId;
+
+    private static string DefaultOwner(TrackingObligation task) =>
+        FinalSubmissionAssignments.UsesCurrentAssignment(task) && task.ReportCycle.ReportDefinition?.SubmittingDivisionId is not null
+            ? "Division access" : "Unassigned";
 
     private static string RecipientDisplay(TrackingObligation row, IReadOnlyDictionary<Guid, string> divisions)
     {

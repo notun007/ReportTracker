@@ -187,9 +187,10 @@ public sealed class DivisionResponsibilityTests
     }
 
     [Fact]
-    public async Task Report_can_be_created_without_officers_and_assigned_later_for_cycle_generation()
+    public async Task Pending_final_submission_follows_the_current_named_or_division_assignment()
     {
-        using var provider = Provider(); await using var scope = provider.CreateAsyncScope();
+        var actor = new MutableActor();
+        using var provider = Provider(actor); await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>(); var f = await Seed(db);
         await db.SaveChangesAsync();
         var request = new CreateReportRequest("LATER", "Assign officers later", null, f.C.Id, "BB", null, "Monthly",
@@ -202,18 +203,50 @@ public sealed class DivisionResponsibilityTests
         var task = await db.TrackingObligations.SingleAsync(x => x.ReportCycle.ReportDefinitionId == report.Id);
         Assert.Null(task.PrimaryAssigneeId);
         var submitterRole = await db.Roles.SingleAsync(x => x.Code == "FINAL_SUBMITTER");
-        db.UserRoles.Add(new UserRole { UserId = f.Submitter.Id, RoleId = submitterRole.Id });
+        var peer = new AppUser { EmployeeId = "PEER", DisplayName = "Peer submitter", Email = "peer@example.test", DivisionId = f.D.Id };
+        var withoutRole = new AppUser { EmployeeId = "NO-ROLE", DisplayName = "No role", Email = "no-role@example.test", DivisionId = f.D.Id };
+        var foreign = new AppUser { EmployeeId = "FOREIGN", DisplayName = "Other submitter", Email = "foreign@example.test", DivisionId = f.A.Id };
+        db.Users.AddRange(peer, withoutRole, foreign);
+        db.UserRoles.AddRange(new UserRole { UserId = peer.Id, RoleId = submitterRole.Id },
+            new UserRole { UserId = foreign.Id, RoleId = submitterRole.Id });
         await db.SaveChangesAsync();
-        var submitterAccess = new TrackingAccess(db, new Actor(f.Submitter.Id));
-        Assert.False(await submitterAccess.AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
+        Task<bool> CanAccess(AppUser user, bool writing) =>
+            new TrackingAccess(db, new Actor(user.Id)).AuthorizedObligations(writing).AnyAsync(x => x.Id == task.Id);
+        foreach (var writing in new[] { false, true })
+        {
+            Assert.True(await CanAccess(f.Submitter, writing));
+            Assert.True(await CanAccess(peer, writing));
+            Assert.False(await CanAccess(withoutRole, writing));
+            Assert.False(await CanAccess(foreign, writing));
+        }
 
         var endpoint = new ReportResponsibilityAssignmentsController(db, new TrackingAccess(db, new Actor(f.Coordinator.Id)));
         var directory = Assert.IsType<ReportResponsibilityAssignments>(Assert.IsType<OkObjectResult>((await endpoint.Get(report.Id, default)).Result).Value);
         Assert.Null(directory.FinalSubmission.PrimaryAssigneeId);
         Assert.Equal(f.D.Id, directory.FinalSubmission.DivisionId);
         await endpoint.Save(report.Id, new(null, null, new(f.Submitter.Id, null), directory.RowVersion), default);
-        Assert.True(await submitterAccess.AuthorizedObligations(true).AnyAsync(x => x.Id == task.Id));
-        Assert.Null(task.PrimaryAssigneeId);
+        Assert.True(await CanAccess(f.Submitter, writing: true));
+        Assert.False(await CanAccess(peer, writing: false));
+        task.PrimaryAssigneeId = f.Submitter.Id;
+        await db.SaveChangesAsync();
+        await endpoint.Save(report.Id, new(null, null, new(peer.Id, null), Convert.ToBase64String(report.RowVersion)), default);
+        Assert.False(await CanAccess(f.Submitter, writing: false));
+        Assert.True(await CanAccess(peer, writing: true));
+        await endpoint.Save(report.Id, new(null, null, new(peer.Id, f.Submitter.Id), Convert.ToBase64String(report.RowVersion)), default);
+        Assert.True(await CanAccess(f.Submitter, writing: true));
+        await endpoint.Save(report.Id, new(null, null, null, Convert.ToBase64String(report.RowVersion)), default);
+        Assert.True(await CanAccess(f.Submitter, writing: true));
+        Assert.True(await CanAccess(peer, writing: true));
+
+        actor.UserId = peer.Id;
+        var service = scope.ServiceProvider.GetRequiredService<ITrackingService>();
+        Assert.Equal("Division access", (await service.GetObligationAsync(task.Id, default))!.Owner);
+        var command = new RecordSendingCommand(DateTime.UtcNow.AddMinutes(-1), "BB", "Email", null,
+            false, null, null, Convert.ToBase64String(task.RowVersion));
+        Assert.True(await service.RecordSendingAsync(task.Id, command, default));
+        Assert.Equal(peer.Id, task.PrimaryAssigneeId);
+        Assert.Equal(peer.Id, (await db.SendingEvents.SingleAsync(x => x.TrackingObligationId == task.Id)).ActingUserId);
+        Assert.False(await CanAccess(f.Submitter, writing: false));
         var version = await db.DefinitionVersions.SingleAsync(x => x.ReportDefinitionId == report.Id);
         Assert.Equal(2, (await db.ScheduleRules.SingleAsync(x => x.DefinitionVersionId == version.Id)).OffsetDays);
     }
@@ -716,8 +749,13 @@ public sealed class DivisionResponsibilityTests
         RecordSendingCommand Sending(bool partial) => new(DateTime.UtcNow.AddMinutes(-1), "BB", "Email", null,
             partial, partial ? ["Draft section"] : null, null, Convert.ToBase64String(main.RowVersion));
         Assert.True(await service.RecordSendingAsync(main.Id, Sending(true), default));
+        Assert.Null((await service.GetObligationAsync(main.Id, default))!.ActualSentAtUtc);
         Assert.Equal(manuallyOpened ? 2 : 1, await db.ReportCycles.CountAsync());
         Assert.True(await service.RecordSendingAsync(main.Id, Sending(false), default));
+        var recorded = await db.SendingEvents.SingleAsync(x => x.TrackingObligationId == main.Id && !x.IsPartial);
+        var sentAt = (await service.GetObligationAsync(main.Id, default))!.ActualSentAtUtc;
+        Assert.Equal(recorded.ActualSentAtUtc, sentAt);
+        Assert.Equal(DateTimeKind.Utc, sentAt!.Value.Kind);
         Assert.Equal(2, await db.ReportCycles.CountAsync());
         var next = await db.ReportCycles.Include(x => x.Obligations).SingleAsync(x => x.PeriodStart == nextStart);
         if (manualId.HasValue) Assert.Equal(manualId.Value, next.Id);

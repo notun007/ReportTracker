@@ -506,7 +506,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         if (report is null) return NotFound();
         await access.RequireReportReadAsync(reportId, AccessPermissions.Cycles, ct);
         var cycles = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
-            .Include(x => x.Obligations).ThenInclude(x => x.ComponentDefinition)
+            .Include(x => x.ReportDefinition).Include(x => x.Obligations).ThenInclude(x => x.ComponentDefinition)
             .OrderByDescending(x => x.PeriodStart).ThenBy(x => x.PeriodKey).ToListAsync(ct);
         var versionIds = cycles.Select(x => x.DefinitionVersionId).Distinct().ToArray();
         var ruleNames = await (from version in db.DefinitionVersions.AsNoTracking()
@@ -520,8 +520,12 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
         {
             if (task.Type == ObligationType.Internal && task.SendingStatus == SendingStatus.NotSent && task.ComponentDefinitionId.HasValue)
                 return (CurrentTeamFor(task)?.PrimaryAssigneeId, CurrentTeamFor(task)?.AlternateAssigneeId);
-            var current = FinalSubmissionAssignments.ForTask(task, assignments);
-            return (task.PrimaryAssigneeId ?? current?.PrimaryAssigneeId, task.AlternateAssigneeId ?? current?.AlternateAssigneeId);
+            if (FinalSubmissionAssignments.UsesCurrentAssignment(task))
+            {
+                var current = FinalSubmissionAssignments.ForTask(task, assignments);
+                return (current?.PrimaryAssigneeId, current?.AlternateAssigneeId);
+            }
+            return (task.PrimaryAssigneeId, task.AlternateAssigneeId);
         }
         static ComponentDefinition? CurrentTeamFor(TrackingObligation task) =>
             task.Type == ObligationType.Internal && task.SendingStatus == SendingStatus.NotSent &&

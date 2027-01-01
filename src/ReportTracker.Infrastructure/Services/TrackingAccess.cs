@@ -88,22 +88,39 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
     public IQueryable<TrackingObligation> AssignedObligations(bool includeContributors = true)
     {
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
-        var divisions = ActiveUserDivisions();
-        var finalSubmitters = FinalSubmissionAssignments.Current(db, DateTime.UtcNow);
+        var liveFinalIds = PendingFinalTasks().Select(x => x.Id);
+        var finalAssignments = AssignedPendingFinalTasks().Select(x => x.Id);
         var liveTaskIds = ComponentContributorAccess.CurrentTeamTasks(db).Select(x => x.Id);
         var liveAssignments = ComponentContributorAccess.AssignedCurrentTasks(db, UserId, includeContributors).Select(x => x.Id);
         var direct = db.TrackingObligations.Where(x => active.Any() &&
             (liveAssignments.Contains(x.Id) ||
-                (!liveTaskIds.Contains(x.Id) && (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId)) ||
-                (x.Type == ObligationType.External && !x.PrimaryAssigneeId.HasValue && x.SendingStatus != SendingStatus.Sent &&
-                 divisions.Contains(x.AccountableDivisionId) && finalSubmitters.Any(a =>
-                     a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId && a.DivisionId == x.AccountableDivisionId &&
-                     (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))));
+                finalAssignments.Contains(x.Id) ||
+                (!liveTaskIds.Contains(x.Id) && !liveFinalIds.Contains(x.Id) &&
+                    (x.PrimaryAssigneeId == UserId || x.AlternateAssigneeId == UserId))));
         if (!includeContributors) return direct;
         var componentIds = ComponentContributorAccess.AssignedComponents(db, UserId)
             .Where(x => !liveTaskIds.Contains(x.Id)).Select(x => x.Id);
         return db.TrackingObligations.Where(x => active.Any() &&
             (direct.Select(a => a.Id).Contains(x.Id) || componentIds.Contains(x.Id)));
+    }
+
+    private IQueryable<TrackingObligation> PendingFinalTasks() =>
+        db.TrackingObligations.Where(task => task.Type == ObligationType.External && task.SendingStatus != SendingStatus.Sent &&
+            (task.ReportCycle.ReportDefinition.SubmittingDivisionId.HasValue || !task.PrimaryAssigneeId.HasValue));
+
+    private IQueryable<TrackingObligation> AssignedPendingFinalTasks()
+    {
+        var grants = Grants(AccessPermissions.ReportSubmit);
+        var divisions = ActiveUserDivisions();
+        var assignments = FinalSubmissionAssignments.Configured(db, DateTime.UtcNow);
+        return from task in PendingFinalTasks()
+               let report = task.ReportCycle.ReportDefinition
+               let division = report.SubmittingDivisionId ?? task.AccountableDivisionId
+               where grants.Any() && divisions.Contains(division) && db.Divisions.Any(d => d.Id == division && d.IsActive) &&
+                   (report.SubmittingDivisionId.HasValue && !assignments.Any(a => a.ReportDefinitionId == report.Id && a.DivisionId == division) ||
+                    assignments.Any(a => a.ReportDefinitionId == report.Id && a.DivisionId == division &&
+                        (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))
+               select task;
     }
 
     public IQueryable<ComponentDefinition> ManageableComponentTeams()
@@ -128,12 +145,12 @@ public sealed class TrackingAccess(ReportTrackerDbContext db, ICurrentUser curre
         var active = db.Users.Where(x => x.Id == UserId && x.IsActive);
         var incomingIds = AssignedReceivingObligations().Select(x => x.Id);
         var coordinatedReportIds = CoordinatedReportIds();
-        var finalSubmitters = FinalSubmissionAssignments.Current(db, DateTime.UtcNow);
+        var liveFinalIds = PendingFinalTasks().Select(x => x.Id);
+        var finalAssignments = AssignedPendingFinalTasks().Select(x => x.Id);
         var assignedIds = AssignedObligations(includeContributors: !writing).Select(x => x.Id);
         return db.TrackingObligations.Where(x => active.Any() &&
-            (!writing || x.Type != ObligationType.External || x.PrimaryAssigneeId.HasValue ||
-                (submitting.Any() && finalSubmitters.Any(a => a.ReportDefinitionId == x.ReportCycle.ReportDefinitionId &&
-                    a.DivisionId == x.AccountableDivisionId && (a.PrimaryAssigneeId == UserId || a.AlternateAssigneeId == UserId)))) && (
+            (!writing || x.Type != ObligationType.External ||
+                (liveFinalIds.Contains(x.Id) ? finalAssignments.Contains(x.Id) : x.PrimaryAssigneeId.HasValue)) && (
             (assignedIds.Contains(x.Id) && (
                 (x.Type == ObligationType.External && submitting.Any()) ||
                 (x.Type != ObligationType.External && preparing.Any()))) ||
