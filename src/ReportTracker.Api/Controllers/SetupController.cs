@@ -38,18 +38,21 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
     }
 
     [HttpGet("reports")]
-    public async Task<IActionResult> Reports(CancellationToken ct, [FromQuery] bool coordinatorOnly = false)
+    public async Task<IActionResult> Reports(CancellationToken ct, [FromQuery] bool coordinatorOnly = false, [FromQuery] bool newestFirst = false)
     {
         await access.EnsureActiveAsync(ct);
         var canView = coordinatorOnly ? await access.HasAsync(AccessPermissions.Coordinate, ct) :
             await access.ConfigurationGrants().AnyAsync(ct);
         var canEdit = await access.HasAsync(AccessPermissions.Reports, ct);
         var coordinated = access.CoordinatedReportIds();
-        var reports = await db.ReportDefinitions.AsNoTracking().Where(x => canView && (!coordinatorOnly || coordinated.Contains(x.Id)))
-            .OrderBy(x => x.Name).Select(x => new
+        var visibleReports = db.ReportDefinitions.AsNoTracking().Where(x => canView && (!coordinatorOnly || coordinated.Contains(x.Id)));
+        var orderedReports = newestFirst
+            ? visibleReports.OrderByDescending(x => x.CreatedAtUtc).ThenBy(x => x.Name).ThenBy(x => x.Code)
+            : visibleReports.OrderBy(x => x.Name);
+        var reports = await orderedReports.Select(x => new
             {
                 x.Id, x.Code, x.Name, x.ReportTypeId, ReportTypeName = x.ReportTypeId == 1 ? "RIT" : "None RIT", x.OwnerDivisionId, x.SubmittingDivisionId, x.ReceivingDivisionId, x.BbRecipient,
-                x.SubmissionRecipientId, x.InstructionReference, x.Description, x.RowVersion, x.UseSameResponsibleDivision,
+                x.SubmissionRecipientId, x.InstructionReference, x.Description, x.RowVersion, x.UseSameResponsibleDivision, x.CreatedAtUtc,
                 CanEdit = x.IsActive && canEdit,
                 RecipientName = x.SubmissionRecipient != null ? x.SubmissionRecipient.Name : x.BbRecipient,
                 Departments = x.SubmissionDepartments.Select(d => new { d.DepartmentId, d.Department.Name }).ToList(),
@@ -85,7 +88,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                 x.InstructionReference, x.Description,
                 x.Version is null ? 0 : deadlineOffsets.GetValueOrDefault(x.Version.Id),
                 Convert.ToBase64String(x.RowVersion), x.CanEdit, locks, x.Version?.CycleRuleNameId, x.Version?.EffectiveFrom,
-                x.UseSameResponsibleDivision);
+                x.UseSameResponsibleDivision, DateTime.SpecifyKind(x.CreatedAtUtc, DateTimeKind.Utc));
         }));
     }
 
@@ -549,7 +552,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
                         ? ComponentValidation.Contributors(CurrentTeamFor(x)?.ContributorsJson, assignees.Primary, assignees.Alternate)
                         : ComponentValidation.Contributors(x.ContributorsJson, x.PrimaryAssigneeId, x.AlternateAssigneeId));
             }).ToList(),
-            ruleNames.GetValueOrDefault(cycle.DefinitionVersionId, "Regular Rule"))).ToList());
+            ruleNames.GetValueOrDefault(cycle.DefinitionVersionId, "Regular Rule"), ReportingCycleAvailability.IsOpen(cycle))).ToList());
     }
 
     [HttpGet("reports/{reportId:guid}/manual-cycle-periods")]
@@ -642,6 +645,7 @@ public sealed class SetupController(ReportTrackerDbContext db, TrackingAccess ac
             throw new TrackingConflictException("A reporting cycle for this report already ends on the selected date.");
         if (conflicts.FirstOrDefault() is { } overlap)
             throw new TrackingConflictException($"The selected reporting period overlaps {overlap.PeriodLabel} ({overlap.PeriodStart:yyyy-MM-dd} to {overlap.PeriodEnd:yyyy-MM-dd}).");
+        await ReportingCycleAvailability.EnsureNoOpenCycleAsync(db, reportId, ct);
         if (!request.Obligations.Any(x => x.Type == "BB")) throw new TrackingValidationException("Include at least one final submission obligation.");
         var cycle = new ReportCycle { ReportDefinitionId = reportId, DefinitionVersionId = version.Id, PeriodKey = periodKey,
             PeriodLabel = periodLabel, PeriodStart = request.PeriodStart, PeriodEnd = request.PeriodEnd };

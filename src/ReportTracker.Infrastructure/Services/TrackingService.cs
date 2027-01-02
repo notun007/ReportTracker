@@ -8,7 +8,7 @@ using ReportTracker.Infrastructure.Persistence;
 
 namespace ReportTracker.Infrastructure.Services;
 
-internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess access, CycleGenerationService cycles) : ITrackingService
+internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess access) : ITrackingService
 {
     public async Task<DashboardSummaryDto> GetDashboardAsync(CancellationToken ct)
     {
@@ -131,8 +131,6 @@ internal sealed class TrackingService(ReportTrackerDbContext db, TrackingAccess 
             EntityType = nameof(TrackingObligation), EntityId = obligationId, Action = "SendingRecorded", ActorUserId = access.UserId,
             DataJson = JsonSerializer.Serialize(new { sending.Id, sending.ActualSentAtUtc, sending.Channel, sending.Reference, sending.IsPartial, sending.ScopeNames })
         });
-        if (obligation.Type == ObligationType.External && !command.IsPartial)
-            await cycles.PrepareNextAfterSubmissionAsync(obligation.ReportCycle, ct);
         await db.SaveChangesAsync(ct);
         return true;
     }

@@ -21,16 +21,11 @@ public static class DependencyInjection
                 oracle.UseOracleSQLCompatibility(OracleSQLCompatibility.DatabaseVersion19)
                     .MigrationsHistoryTable("rt_ef_migrations_history")));
         services.AddScoped<ITrackingService, TrackingService>();
-        services.AddScoped<CycleGenerationService>();
-        services.AddScoped<ICycleGenerationService>(provider => provider.GetRequiredService<CycleGenerationService>());
+        services.AddScoped<ICycleGenerationService, CycleGenerationService>();
         services.AddScoped<INotificationAutomationService, NotificationAutomationService>();
         services.AddScoped<TrackingAccess>();
         if (configuration.GetValue("Automation:Enabled", true))
-        {
-            if (configuration.GetValue("Automation:BulkCycleGenerationEnabled", false))
-                services.AddHostedService<OperationsAutomationWorker>();
             services.AddHostedService<NotificationAutomationWorker>();
-        }
         return services;
     }
 }

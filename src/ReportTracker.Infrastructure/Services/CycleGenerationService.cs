@@ -1,9 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
 using ReportTracker.Application.Abstractions;
 using ReportTracker.Application.Contracts;
 using ReportTracker.Domain.Entities;
@@ -17,12 +14,12 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
 {
     public async Task<GenerateCycleResult> GenerateOneAsync(Guid reportId, CancellationToken ct)
     {
-        var latest = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
-            .Include(x => x.Obligations).OrderByDescending(x => x.PeriodStart).FirstOrDefaultAsync(ct);
         var report = await LoadReportAsync(reportId, ct)
             ?? throw new TrackingValidationException("Choose an active report.");
-        if (latest is not null && !latest.Obligations.Any(x => x.Type == ObligationType.External && x.SendingStatus == SendingStatus.Sent))
-            return new(latest.Id, latest.PeriodLabel, false);
+        var latest = await db.ReportCycles.AsNoTracking().Where(x => x.ReportDefinitionId == reportId)
+            .OrderByDescending(x => x.PeriodStart).FirstOrDefaultAsync(ct)
+            ?? throw new TrackingValidationException("Please create the first cycle manually.");
+        await ReportingCycleAvailability.EnsureNoOpenCycleAsync(db, reportId, ct);
 
         var result = await PrepareCycleAsync(report, latest, ct)
             ?? throw new TrackingValidationException("No eligible period can be generated from the report's saved rule. Use manual creation for ad-hoc periods.");
@@ -30,30 +27,15 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
         return result;
     }
 
-    internal async Task PrepareNextAfterSubmissionAsync(ReportCycle previous, CancellationToken ct)
-    {
-        var report = await LoadReportAsync(previous.ReportDefinitionId, ct);
-        if (report is null) return;
-        try
-        {
-            await PrepareCycleAsync(report, previous, ct);
-        }
-        catch (TrackingValidationException exception)
-        {
-            db.AuditEvents.Add(new AuditEvent { EntityType = nameof(ReportCycle), EntityId = previous.Id,
-                Action = "NextCycleGenerationSkipped", DataJson = JsonSerializer.Serialize(new { exception.Message }) });
-        }
-    }
-
     private Task<ReportDefinition?> LoadReportAsync(Guid reportId, CancellationToken ct) =>
         db.ReportDefinitions.Include(x => x.Versions).ThenInclude(x => x.CycleRuleName)
             .Include(x => x.SubmissionRecipient).Include(x => x.SubmissionDepartments).ThenInclude(x => x.Department)
             .AsSplitQuery().SingleOrDefaultAsync(x => x.Id == reportId && x.IsActive, ct);
 
-    private async Task<GenerateCycleResult?> PrepareCycleAsync(ReportDefinition report, ReportCycle? previous, CancellationToken ct)
+    private async Task<GenerateCycleResult?> PrepareCycleAsync(ReportDefinition report, ReportCycle previous, CancellationToken ct)
     {
-        if (previous?.PeriodEnd.Year >= 9999) return null;
-        var from = previous is null ? DhakaDate(DateTime.UtcNow) : previous.PeriodEnd.AddDays(1);
+        if (previous.PeriodEnd.Year >= 9999) return null;
+        var from = previous.PeriodEnd.AddDays(1);
         var presets = await db.SchedulePresets.AsNoTracking().OrderByDescending(x => x.Version).ToListAsync(ct);
         var candidates = new List<(DefinitionVersion Version, (string Key, string Label, DateOnly Start, DateOnly End) Period)>();
         foreach (var version in report.Versions.Where(x => x.Frequency != Frequency.AdHoc && Enum.IsDefined(x.Frequency) &&
@@ -63,13 +45,10 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             if (anchor.Year > 9998) continue;
             var through = LastStart(version, new DateOnly(Math.Min(anchor.Year + 1, 9998), 12, 31));
             if (through < anchor) continue;
-            var yearStart = previous is null && version.CycleRuleName?.WeeklySchedule(version.EffectiveFrom) is not null
-                ? anchor.Year - 1 : anchor.Year;
             var periods = version.Frequency == Frequency.Daily ? Periods(Frequency.Daily, anchor, through)
-                : Enumerable.Range(yearStart, through.Year - yearStart + 1)
+                : Enumerable.Range(anchor.Year, through.Year - anchor.Year + 1)
                     .SelectMany(year => ForYear(version, year, presets));
-            foreach (var period in periods.Where(x => x.Start >= version.EffectiveFrom && x.Start <= through &&
-                (previous is null ? x.End >= from : x.Start >= from)))
+            foreach (var period in periods.Where(x => x.Start >= anchor && x.Start <= through))
             {
                 // A newer version takes over from its effective start, including periods the older rule would generate.
                 if (VersionAt(report.Versions, period.Start)?.Id != version.Id) continue;
@@ -97,7 +76,7 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
             .Where(x => x.ReportDefinitionId == report.Id && x.DivisionId == submitting)
             .OrderByDescending(x => x.EffectiveFromUtc).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
         var cycle = StageCycle(report, selectedVersion, planned, DeadlineDate(planned.End, deadline), components,
-            divisions, assignment, previous is null ? "FirstCycleGenerated" : "NextCycleGenerated");
+            divisions, assignment, "NextCycleGenerated");
         return new(cycle.Id, cycle.PeriodLabel, true);
     }
 
@@ -357,23 +336,5 @@ internal sealed class CycleGenerationService(ReportTrackerDbContext db) : ICycle
                 start = new(date.Year, 1, 1); end = new(date.Year, 12, 31); key = date.Year.ToString(CultureInfo.InvariantCulture); label = date.Year.ToString(CultureInfo.InvariantCulture); break;
         }
         return (key, label, start, end);
-    }
-}
-
-internal sealed class OperationsAutomationWorker(IServiceScopeFactory scopeFactory, ILogger<OperationsAutomationWorker> logger) : BackgroundService
-{
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                await using var scope = scopeFactory.CreateAsyncScope();
-                var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
-                await generator.GenerateAsync(DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TrackingRules.Dhaka)).AddDays(60), stoppingToken);
-            }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested) { logger.LogError(ex, "Scheduled ReportTracker automation failed."); }
-            await Task.Delay(TimeSpan.FromHours(6), stoppingToken);
-        }
     }
 }

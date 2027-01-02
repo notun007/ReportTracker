@@ -19,17 +19,10 @@ public sealed class AutomationController(ICycleGenerationService generator, Trac
     }
 
     [HttpPost("generate-cycles")]
-    public async Task<ActionResult<GenerationResult>> GenerateCycles([FromQuery] DateOnly through, CancellationToken ct)
+    public async Task<ActionResult<GenerationResult>> GenerateCycles(CancellationToken ct)
     {
         await access.RequireAsync(AccessPermissions.Reference, ct);
-        try
-        {
-            return Ok(await generator.GenerateAsync(through, ct));
-        }
-        catch (DbUpdateException exception) when (IsDuplicateCycle(exception))
-        {
-            return DuplicateCycleConflict();
-        }
+        return BulkGenerationDisabled();
     }
 
     [HttpGet("yearly-cycles/preview")]
@@ -40,29 +33,18 @@ public sealed class AutomationController(ICycleGenerationService generator, Trac
     }
 
     [HttpPost("yearly-cycles")]
-    public async Task<ActionResult<YearlyCycleGenerationResult>> GenerateYear([FromQuery] int year,
+    public async Task<ActionResult<YearlyCycleGenerationResult>> GenerateYear(
         GenerateYearlyCyclesRequest request, CancellationToken ct)
     {
         await AuthorizeYearlyGeneration(request.ReportId, ct);
-        try
-        {
-            return Ok(await generator.GenerateYearAsync(year, request.ReportId, request.PeriodKeys, ct));
-        }
-        catch (DbUpdateException exception) when (IsDuplicateCycle(exception))
-        {
-            return DuplicateCycleConflict();
-        }
+        return BulkGenerationDisabled();
     }
 
-    private static bool IsDuplicateCycle(DbUpdateException exception) =>
-        exception.InnerException?.Message.Contains(
-            "uq_rt_report_cycles_report_definition_id_period_key", StringComparison.OrdinalIgnoreCase) == true;
-
-    private ConflictObjectResult DuplicateCycleConflict() => Conflict(new ProblemDetails
+    private ConflictObjectResult BulkGenerationDisabled() => Conflict(new ProblemDetails
     {
         Status = StatusCodes.Status409Conflict,
-        Title = "Reporting cycles already exist.",
-        Detail = "One or more selected reporting cycles already exist. Refresh the cycle list and generate only missing periods."
+        Title = "Bulk cycle generation is disabled.",
+        Detail = "Use Create manually for the first cycle and Generate cycle after final submission is complete."
     });
 
     private async Task AuthorizeYearlyGeneration(Guid? reportId, CancellationToken ct)

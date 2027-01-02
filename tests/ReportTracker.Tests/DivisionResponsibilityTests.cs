@@ -707,7 +707,7 @@ public sealed class DivisionResponsibilityTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task First_cycle_and_completed_final_submission_create_one_period_and_reuse_a_manual_next_cycle(bool manuallyOpened)
+    public async Task Cycles_start_manually_and_only_advance_on_request_after_final_submission(bool manuallyOpened)
     {
         var actor = new MutableActor();
         using var provider = Provider(actor); await using var scope = provider.CreateAsyncScope();
@@ -722,43 +722,49 @@ public sealed class DivisionResponsibilityTests
         version.CycleRuleNameId = rule.Id;
         await db.SaveChangesAsync();
         var generator = scope.ServiceProvider.GetRequiredService<ICycleGenerationService>();
-        var first = await generator.GenerateOneAsync(f.Report.Id, default);
-        Assert.True(first.Created);
-        Assert.False((await generator.GenerateOneAsync(f.Report.Id, default)).Created);
+        var controller = Controller(db, f.Coordinator.Id);
+        var firstRequired = await Assert.ThrowsAsync<TrackingValidationException>(() => generator.GenerateOneAsync(f.Report.Id, default));
+        Assert.Equal("Please create the first cycle manually.", firstRequired.Message);
+        Assert.Empty(await db.ReportCycles.ToListAsync());
+        var firstStart = rule.WeeklySchedule(version.EffectiveFrom)!.FirstStart;
+        CreateCycleRequest ManualPeriod(DateOnly start) => new("manual", "Manual", start, start.AddDays(rule.DaysAfterStart!.Value),
+            [new("Final report", "BB", f.D.Id, null, null, "BB", DateTime.UtcNow.AddDays(2), false, true)], start.Year);
+        Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, ManualPeriod(firstStart), default));
         var cycle = await db.ReportCycles.Include(x => x.Obligations).SingleAsync();
-        Assert.Equal(rule.WeeklySchedule(version.EffectiveFrom)!.FirstStart, cycle.PeriodStart);
-        Assert.Equal(first.CycleId, cycle.Id);
+        Assert.Equal(firstStart, cycle.PeriodStart);
         var nextStart = cycle.PeriodEnd.AddDays(1);
-        var manualOptions = Assert.IsType<ManualCyclePeriods>(Assert.IsType<OkObjectResult>(
-            (await Controller(db, f.Coordinator.Id).GetManualCyclePeriods(f.Report.Id, null, default)).Result).Value);
-        Assert.Equal(nextStart.Year, manualOptions.Year);
-        Assert.Equal(nextStart, manualOptions.Periods.Single(x => x.PeriodKey == manualOptions.SelectedPeriodKey).PeriodStart);
-        Assert.DoesNotContain(manualOptions.Periods, x => x.PeriodKey == cycle.PeriodKey);
+        await Assert.ThrowsAsync<TrackingConflictException>(() => generator.GenerateOneAsync(f.Report.Id, default));
+        await Assert.ThrowsAsync<TrackingConflictException>(() => controller.CreateCycle(f.Report.Id, ManualPeriod(nextStart), default));
         var main = Assert.Single(cycle.Obligations, x => x.Type == ObligationType.External);
         foreach (var task in cycle.Obligations.Where(x => x.Type == ObligationType.Internal)) task.SendingStatus = SendingStatus.Sent;
         await db.SaveChangesAsync();
-        Guid? manualId = null;
-        if (manuallyOpened)
-        {
-            var manual = new CreateCycleRequest("next", "Next", nextStart, nextStart.AddDays(rule.DaysAfterStart!.Value),
-                [new("Final report", "BB", f.D.Id, null, null, "BB", DateTime.UtcNow.AddDays(2), false, true)], nextStart.Year);
-            Assert.IsType<CreatedResult>(await Controller(db, f.Coordinator.Id).CreateCycle(f.Report.Id, manual, default));
-            manualId = (await db.ReportCycles.SingleAsync(x => x.PeriodStart == nextStart)).Id;
-        }
         var service = scope.ServiceProvider.GetRequiredService<ITrackingService>();
         RecordSendingCommand Sending(bool partial) => new(DateTime.UtcNow.AddMinutes(-1), "BB", "Email", null,
             partial, partial ? ["Draft section"] : null, null, Convert.ToBase64String(main.RowVersion));
         Assert.True(await service.RecordSendingAsync(main.Id, Sending(true), default));
         Assert.Null((await service.GetObligationAsync(main.Id, default))!.ActualSentAtUtc);
-        Assert.Equal(manuallyOpened ? 2 : 1, await db.ReportCycles.CountAsync());
+        await Assert.ThrowsAsync<TrackingConflictException>(() => generator.GenerateOneAsync(f.Report.Id, default));
+        Assert.Equal(1, await db.ReportCycles.CountAsync());
         Assert.True(await service.RecordSendingAsync(main.Id, Sending(false), default));
         var recorded = await db.SendingEvents.SingleAsync(x => x.TrackingObligationId == main.Id && !x.IsPartial);
         var sentAt = (await service.GetObligationAsync(main.Id, default))!.ActualSentAtUtc;
         Assert.Equal(recorded.ActualSentAtUtc, sentAt);
         Assert.Equal(DateTimeKind.Utc, sentAt!.Value.Kind);
+        Assert.Equal(1, await db.ReportCycles.CountAsync());
+        var manualOptions = Assert.IsType<ManualCyclePeriods>(Assert.IsType<OkObjectResult>(
+            (await controller.GetManualCyclePeriods(f.Report.Id, null, default)).Result).Value);
+        Assert.Equal(nextStart, manualOptions.Periods.Single(x => x.PeriodKey == manualOptions.SelectedPeriodKey).PeriodStart);
+        if (manuallyOpened)
+            Assert.IsType<CreatedResult>(await controller.CreateCycle(f.Report.Id, ManualPeriod(nextStart), default));
+        else
+            Assert.True((await generator.GenerateOneAsync(f.Report.Id, default)).Created);
         Assert.Equal(2, await db.ReportCycles.CountAsync());
         var next = await db.ReportCycles.Include(x => x.Obligations).SingleAsync(x => x.PeriodStart == nextStart);
-        if (manualId.HasValue) Assert.Equal(manualId.Value, next.Id);
+        Assert.Equal(nextStart.AddDays(6), next.PeriodEnd);
+        await Assert.ThrowsAsync<TrackingConflictException>(() => generator.GenerateOneAsync(f.Report.Id, default));
+        var cycleList = Assert.IsType<List<ReportingCycleItem>>(Assert.IsType<OkObjectResult>(
+            (await controller.Cycles(f.Report.Id, default)).Result).Value);
+        Assert.Equal(next.Id, Assert.Single(cycleList, x => x.IsOpen).Id);
         Assert.Equal(2, next.Obligations.Count(x => x.ComponentDefinitionId.HasValue));
         Assert.All(await db.SendingEvents.Where(x => x.TrackingObligationId == main.Id).ToListAsync(),
             sending => Assert.Equal(f.Submitter.Id, sending.ActingUserId));
@@ -804,6 +810,8 @@ public sealed class DivisionResponsibilityTests
         await scope.ServiceProvider.GetRequiredService<ICycleGenerationService>().GenerateAsync(Today(), default);
         var automatic = await db.TrackingObligations.SingleAsync(x => x.ReportCycle.ReportDefinitionId == report.Id);
         Assert.Equal(item.SubmissionDestination, automatic.Recipient);
+        automatic.SendingStatus = SendingStatus.Sent;
+        await db.SaveChangesAsync();
         Assert.IsType<NoContentResult>(await controller.SetSubmissionDestination(report.Id, new(other.Id, [unrelated.Id]), default));
         var manualDate = new DateOnly(Today().Year + 1, 1, 1);
         var manual = new CreateCycleRequest("new-destination", "New destination", manualDate, manualDate.AddMonths(1).AddDays(-1),
@@ -858,6 +866,30 @@ public sealed class DivisionResponsibilityTests
         if (actor is not null) services.AddSingleton(actor);
         return services.BuildServiceProvider();
     }
+    [Fact]
+    public async Task Directory_orders_by_creation_date_and_report_pickers_default_to_name()
+    {
+        using var provider = Provider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ReportTrackerDbContext>();
+        var fixture = await Seed(db);
+        db.ReportDefinitions.Add(new ReportDefinition
+        {
+            Code = "NEWER", Name = "Zebra", OwnerDivisionId = fixture.C.Id, BbRecipient = "BB",
+            CreatedAtUtc = fixture.Report.CreatedAtUtc.AddHours(1)
+        });
+        await db.SaveChangesAsync();
+
+        var controller = Controller(db, fixture.Coordinator.Id);
+        var directory = Assert.IsAssignableFrom<IEnumerable<ReportItem>>(
+            Assert.IsType<OkObjectResult>(await controller.Reports(default, newestFirst: true)).Value);
+        var picker = Assert.IsAssignableFrom<IEnumerable<ReportItem>>(
+            Assert.IsType<OkObjectResult>(await controller.Reports(default)).Value);
+
+        Assert.Equal(new[] { "NEWER", "RIT" }, directory.Select(report => report.Code));
+        Assert.Equal(new[] { "RIT", "NEWER" }, picker.Select(report => report.Code));
+    }
+
     private static SetupController Controller(ReportTrackerDbContext db, Guid actor) => new(db, new TrackingAccess(db, new Actor(actor)), new PasswordHasher<AppUser>());
     private sealed record Actor(Guid UserId) : ICurrentUser;
     private sealed class MutableActor : ICurrentUser { public Guid UserId { get; set; } }

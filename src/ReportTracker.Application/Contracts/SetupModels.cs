@@ -73,7 +73,7 @@ public sealed record ReportItem(Guid Id, string Code, string Name, Guid OwnerDiv
     TimeOnly? DueTime = null, int? ComponentDeadlineOffsetDays = null, string? TimeZoneId = null,
     string? InstructionReference = null, string? Description = null, int ReportDeadlineOffsetDays = 0,
     string RowVersion = "", bool CanEdit = false, ReportDivisionLocks? DivisionLocks = null, Guid? CycleRuleNameId = null,
-    DateOnly? EffectiveFrom = null, bool UseSameResponsibleDivision = false);
+    DateOnly? EffectiveFrom = null, bool UseSameResponsibleDivision = false, DateTime? CreatedAtUtc = null);
 public sealed record ReportDivisionLocks(bool Coordinating, bool Receiving, bool FinalSubmitting);
 public sealed record SubmissionRecipientItem(Guid Id, string Name, IReadOnlyList<LookupItem> Departments);
 public sealed record CreateSubmissionRecipientRequest([Required, StringLength(250)] string Name);
@@ -87,7 +87,7 @@ public sealed record CreateCycleRequest(
     [Required, MinLength(1), MaxLength(100)] IReadOnlyList<CreateObligationRequest> Obligations,
     [Range(2000, 9998)] int? ReportingYear = null);
 public sealed record ReportingCycleItem(Guid Id, string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd,
-    IReadOnlyList<CycleObligationItem> Obligations, string CycleRuleName = "Regular Rule");
+    IReadOnlyList<CycleObligationItem> Obligations, string CycleRuleName = "Regular Rule", bool IsOpen = false);
 public sealed record ManualCycleComponent(string Name, int DeadlineLeadDays);
 public sealed record ManualCyclePeriod(string PeriodKey, string PeriodLabel, DateOnly PeriodStart, DateOnly PeriodEnd,
     string Frequency, string CycleRuleName, DateTime FinalDueAtUtc, bool ReceiptRequired, IReadOnlyList<ManualCycleComponent> Components);
